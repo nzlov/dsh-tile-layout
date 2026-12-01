@@ -259,3 +259,26 @@ export function sessionPickerChoices(order, targets, ids, byId, archived, ready)
   return [...order.map(anchor => ({ anchor, sessionId: tileSessionId(targets, anchor) })),
     ...available.map(sessionId => ({ sessionId }))];
 }
+
+export function filterSessionPickerChoices(choices, { byId, workspaceOf, statuses, query, project, runStatus, untitled }) {
+  const search = query.trim().toLocaleLowerCase();
+  const matches = [];
+  for (const choice of choices) {
+    const { sessionId } = choice;
+    const row = Object.hasOwn(byId, sessionId) ? byId[sessionId] : undefined;
+    const workspace = workspaceOf.get(sessionId);
+    if (project && project !== (workspace ? `workspace:${workspace.workspaceId}` : 'unassigned')) continue;
+
+    const live = statuses?.get(sessionId);
+    const running = live?.running ?? row?.running;
+    const status = live?.pendingInteraction ? 'waiting' : running === true ? 'running' : running === false ? 'idle' : 'unknown';
+    if (runStatus && runStatus !== status) continue;
+
+    const title = row?.displayTitle || untitled;
+    const detail = workspace?.title || row?.cwd || '';
+    if (search && ![title + ' ' + detail, row?.cwd, workspace?.path]
+      .some(value => value?.toLocaleLowerCase().includes(search))) continue;
+    matches.push({ ...choice, title, detail, status });
+  }
+  return matches;
+}

@@ -3,6 +3,7 @@ export function createTilePlugin(React, css, dictionaries) {
   const panel = 'dsh-tile-layout';
   const mobileQuery = '(max-width: 767px), (max-width: 950px) and (pointer: coarse)';
   const Splitter = createSplitter(React);
+  const statusLabels = { running: 'statusRunning', waiting: 'statusWaiting', idle: 'statusIdle', unknown: 'statusUnknown' };
   const headerCss = `.dsh-st-toggle{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.dsh-st-toggle:hover,.dsh-st-toggle[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-brand-text)}.dsh-st-toggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}`;
 
   const paths = {
@@ -89,7 +90,7 @@ export function createTilePlugin(React, css, dictionaries) {
           }, h(Icon, { name: selected ? 'tilesSelected' : 'tiles' })));
       }
 
-      function Panel({ useSessions, useWorkspaces, t }) {
+      function Panel({ useSessions, useSessionStatus = () => undefined, useWorkspaces, t }) {
         const { order, saveFailed } = useOrder();
         const { targets, saveFailed: bindingFailed } = useBindings();
         const rootOf = id => tileSessionId(targets, id);
@@ -103,13 +104,12 @@ export function createTilePlugin(React, css, dictionaries) {
         const archived = useMemo(() => new Set(archivedIds), [archivedIds]);
         const workspaceOf = useMemo(() => {
           const result = new Map();
-          for (const item of workspaceList) for (const id of item.sessionIds) result.set(id, item.title);
+          for (const item of workspaceList) for (const id of item.sessionIds) result.set(id, item);
           return result;
         }, [workspaceList]);
         const ready = sessionPhase === 'ready' && workspacePhase === 'ready';
         const rowOf = id => Object.hasOwn(byId, id) ? byId[id] : undefined;
         const titleOf = id => rowOf(id)?.displayTitle || t('untitled');
-        const detailOf = id => workspaceOf.get(id) || rowOf(id)?.cwd || '';
         const availability = id => sessionAvailability(rowOf(id), archived.has(id), ready);
 
         const [manage, setManage] = useState(false);
@@ -117,6 +117,9 @@ export function createTilePlugin(React, css, dictionaries) {
         const [newError, setNewError] = useState(false);
         const [revealId, setRevealId] = useState(null);
         const [query, setQuery] = useState('');
+        const [projectFilter, setProjectFilter] = useState('');
+        const [runStatus, setRunStatus] = useState('');
+        const statuses = useSessionStatus(state => manage ? state : undefined);
         const [activeId, setActiveId] = useState(null);
         const [frameSessions, setFrameSessions] = useState(() => Object.create(null));
         const pendingRoots = useRef(new Map());
@@ -215,7 +218,10 @@ export function createTilePlugin(React, css, dictionaries) {
         }
         function showManage() {
           if (createPending.current) return;
-          setQuery(''); setManage(true);
+          setQuery('');
+          setProjectFilter('');
+          setRunStatus('');
+          setManage(true);
         }
         function finishManage() { setManage(false); }
         useEffect(() => {
@@ -300,9 +306,12 @@ export function createTilePlugin(React, css, dictionaries) {
         // Moving an iframe's DOM subtree reloads its browsing context. Keep
         // desktop DOM order stable; only gridColumn follows the user's order.
         const rendered = mobile ? visible : visible.slice().sort();
-        const search = query.trim().toLocaleLowerCase();
-        const choices = manage ? sessionPickerChoices(order, targets, ids, byId, archived, ready)
-          .filter(choice => !search || `${titleOf(choice.sessionId)} ${detailOf(choice.sessionId)}`.toLocaleLowerCase().includes(search)) : [];
+        const project = projectFilter === 'unassigned' || workspaceList.some(item => `workspace:${item.workspaceId}` === projectFilter)
+          ? projectFilter : '';
+        const choices = manage ? filterSessionPickerChoices(sessionPickerChoices(order, targets, ids, byId, archived, ready), {
+          byId, workspaceOf, statuses, query, project, runStatus, untitled: t('untitled'),
+        }) : [];
+        const filtering = Boolean(query.trim() || project || runStatus);
         const columns = mobile ? 1 : Math.max(visible.length, 1);
         const measured = !mobile && viewport.width > 0;
         const stableSizing = useMemo(() => measured ? retainSessionWidths(sizing, order, viewport.width) : sizing,
@@ -380,22 +389,33 @@ export function createTilePlugin(React, css, dictionaries) {
             h('div', { className: 'dsh-st-picker-head' }, h('h2', null, t('manage')),
               h(Button, { className: 'dsh-st-secondary', onClick: finishManage }, t('done'))),
             h('p', { className: 'dsh-st-muted' }, t('manageHint')),
-            h('input', {
-              className: 'dsh-st-search', type: 'search', ref: searchRef, value: query,
-              'aria-label': t('search'), placeholder: t('search'), onChange: event => setQuery(event.currentTarget.value),
-            }),
+            h('div', { className: 'dsh-st-picker-controls' },
+              h('input', {
+                className: 'dsh-st-search', type: 'search', ref: searchRef, value: query,
+                'aria-label': t('search'), placeholder: t('search'), onChange: event => setQuery(event.currentTarget.value),
+              }),
+              h('div', { className: 'dsh-st-picker-filters' },
+                h('label', null, h('span', null, t('project')),
+                  h('select', { className: 'dsh-st-filter', value: project, onChange: event => setProjectFilter(event.currentTarget.value) },
+                    h('option', { value: '' }, t('allProjects')),
+                    workspaceList.map(item => h('option', { key: item.workspaceId, value: `workspace:${item.workspaceId}` }, item.title)),
+                    h('option', { value: 'unassigned' }, t('noProject')))),
+                h('label', null, h('span', null, t('runStatus')),
+                  h('select', { className: 'dsh-st-filter', value: runStatus, onChange: event => setRunStatus(event.currentTarget.value) },
+                    h('option', { value: '' }, t('allRunStatuses')),
+                    Object.entries(statusLabels).map(([value, key]) => h('option', { key: value, value }, t(key))))))),
             choices.length === 0
-              ? h('p', { className: 'dsh-st-muted', role: 'status' }, t(search ? 'noResults' : ready ? 'noSessions' : 'loading'))
-              : h('ul', { className: 'dsh-st-list' }, choices.map(({ anchor, sessionId }) => {
+              ? h('p', { className: 'dsh-st-muted', role: 'status' }, t(!ready ? 'loading' : filtering ? 'noResults' : 'noSessions'))
+              : h('ul', { className: 'dsh-st-list' }, choices.map(({ anchor, sessionId, title, detail, status }) => {
                 const position = anchor === undefined ? -1 : order.indexOf(anchor);
-                 const title = titleOf(sessionId);
                 const unavailable = availability(sessionId);
-                const detail = unavailable ? t(unavailable) : detailOf(sessionId);
+                const subtitle = unavailable ? t(unavailable) : detail;
                 return h('li', { key: anchor === undefined ? `session:${sessionId}` : `tile:${anchor}`, className: 'dsh-st-row' },
                   h('label', { className: 'dsh-st-choice' },
                     h('input', { type: 'checkbox', checked: position >= 0, onChange: () => anchor === undefined ? addSession(sessionId) : toggle(anchor) }),
                     h('span', { className: 'dsh-st-choice-text' }, h('span', { title }, title),
-                      detail && h('small', { title: detail }, detail))),
+                      subtitle && h('small', { title: subtitle }, subtitle)),
+                    h('span', { className: 'dsh-st-session-status', 'data-status': status }, t(statusLabels[status]))),
                   position >= 0 && h('div', { className: 'dsh-st-row-actions' },
                     h(Button, { icon: 'up', label: `${t('earlier')} · ${title}`, disabled: position === 0,
                       onClick: () => store.step(anchor, -1) }),
