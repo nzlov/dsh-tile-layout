@@ -1,8 +1,11 @@
-export function createTilePlugin(React, css, dictionaries) {
+import { createTileLineage } from './lineage-view.js';
+
+export function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
   const { createElement: h, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
   const panel = 'dsh-tile-layout';
   const mobileQuery = '(max-width: 767px), (max-width: 950px) and (pointer: coarse)';
   const Splitter = createSplitter(React);
+  const TileLineage = createTileLineage(React, createPortal, primitives);
   const statusLabels = { running: 'statusRunning', waiting: 'statusWaiting', idle: 'statusIdle', unknown: 'statusUnknown' };
   const headerCss = `.dsh-st-toggle{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.dsh-st-toggle:hover,.dsh-st-toggle[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-brand-text)}.dsh-st-toggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}`;
 
@@ -123,6 +126,7 @@ export function createTilePlugin(React, css, dictionaries) {
         const [activeId, setActiveId] = useState(null);
         const [frameSessions, setFrameSessions] = useState(() => Object.create(null));
         const pendingRoots = useRef(new Map());
+        const frameCommands = useRef(new Map()).current;
         const [mobile, setMobile] = useState(() => window.matchMedia(mobileQuery).matches);
         const [viewport, setViewport] = useState({ width: 0, height: 0 });
         const [preview, setPreview] = useState(null);
@@ -191,19 +195,13 @@ export function createTilePlugin(React, css, dictionaries) {
           if (!store.getSnapshot().order.includes(anchor)) return;
           setFrameSessions(old => old[anchor] === next ? old : Object.assign(Object.create(null), old, { [anchor]: next }));
           const liveRows = ctx.sessions.list.getSnapshot().byId;
-          if (canRememberRootSession(next, rootHint, liveRows)) {
-            pendingRoots.current.delete(anchor);
-            bindings.bind(anchor, next);
-          } else if (rootHint !== false && !Object.hasOwn(liveRows, next)) {
-            pendingRoots.current.set(anchor, next);
-          } else pendingRoots.current.delete(anchor);
+          reconcileTileRoot(anchor, next, rootHint, liveRows, pendingRoots.current, bindings);
         }
         useEffect(() => {
           for (const [anchor, next] of pendingRoots.current) {
             if (!order.includes(anchor)) { pendingRoots.current.delete(anchor); continue; }
             if (!Object.hasOwn(byId, next)) continue;
-            pendingRoots.current.delete(anchor);
-            if (canRememberRootSession(next, undefined, byId)) bindings.bind(anchor, next);
+            reconcileTileRoot(anchor, next, undefined, byId, pendingRoots.current, bindings);
           }
         }, [byId, order]);
         function toggle(id) {
@@ -470,7 +468,10 @@ export function createTilePlugin(React, css, dictionaries) {
                     event.preventDefault(); event.stopPropagation(); store.step(id, offset);
                   },
                 }),
-                h('h2', { title }, title),
+                h(TileLineage, {
+                  sessionId, displayedId, byId, workspaceOf, title, t, sessions: ctx.sessions, useSessions, useSessionStatus,
+                  navigate: (next, parent) => frameCommands.get(id)?.(next, parent),
+                }),
                 mobile && order.length > 1 && h('span', { className: 'dsh-st-mobile-nav' },
                   h(Button, { icon: 'prev', label: t('prev'), disabled: index === 0, onClick: () => navigate(-1) }),
                   h(Button, { icon: 'next', label: t('next'), disabled: index >= order.length - 1, onClick: () => navigate(1) })),
@@ -482,7 +483,7 @@ export function createTilePlugin(React, css, dictionaries) {
                 locked || notReady
                   ? h(PaneMessage, { text: t(locked ? 'loading' : notReady), busy: locked, t })
                   : h(NativeFrame, {
-                    id, sessionId, title, t, onSwipe: direction => { if (mobile) navigate(direction); },
+                    id, sessionId, title, t, commands: frameCommands, onSwipe: direction => { if (mobile) navigate(direction); },
                     onNavigate: (next, rootHint) => frameNavigated(id, next, rootHint),
                   })));
             }),

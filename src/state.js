@@ -73,6 +73,14 @@ export function canRememberRootSession(id, hint, byId) {
   return hint === true || row !== undefined;
 }
 
+export function reconcileTileRoot(anchor, id, hint, byId, pending, bindings) {
+  if (canRememberRootSession(id, hint, byId)) {
+    pending.delete(anchor);
+    bindings.bind(anchor, id);
+  } else if (hint !== false && !Object.hasOwn(byId, id)) pending.set(anchor, id);
+  else pending.delete(anchor);
+}
+
 export function createSessionBindingStore(getStorage, events) {
   const listeners = new Set();
   let snapshot = { targets: Object.create(null), saveFailed: false };

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canRememberRootSession, chooseSessionTile, createOrderStore, createSessionBindingStore, findSessionTile, parseSessionBindings, SESSION_BINDINGS_KEY, tileSessionId } from '../src/state.js';
+import { canRememberRootSession, chooseSessionTile, createOrderStore, createSessionBindingStore, findSessionTile, parseSessionBindings, reconcileTileRoot, SESSION_BINDINGS_KEY, tileSessionId } from '../src/state.js';
 import { createSizingStore, retainSessionWidths, resizeSessionWidth, sessionStrip } from '../src/layout.js';
 
 function fixture() {
@@ -39,6 +39,30 @@ test('only committed root identities are remembered; subagent previews remain te
   assert.equal(canRememberRootSession('child', undefined, { child: { origin: 'subagent' } }), false);
   assert.equal(canRememberRootSession('child', true, { child: { origin: 'subagent' } }), false);
   assert.equal(canRememberRootSession('', true, {}), false);
+});
+
+test('child, sibling, grandchild, and return navigation keep the saved root and cancel obsolete pending hints', () => {
+  const { storage, events } = fixture();
+  const bindings = createSessionBindingStore(() => storage, events);
+  const pending = new Map();
+  const anchor = 'blank-anchor';
+  const rows = { root: { origin: 'user' }, child: { origin: 'subagent' }, sibling: { origin: 'subagent' } };
+  reconcileTileRoot(anchor, 'root', true, rows, pending, bindings);
+  const original = bindings.getSnapshot();
+  reconcileTileRoot(anchor, 'child', false, rows, pending, bindings);
+  reconcileTileRoot(anchor, 'sibling', undefined, rows, pending, bindings);
+  reconcileTileRoot(anchor, 'grandchild', undefined, rows, pending, bindings);
+  assert.equal(pending.get(anchor), 'grandchild');
+  reconcileTileRoot(anchor, 'grandchild', false, rows, pending, bindings);
+  reconcileTileRoot(anchor, 'another-grandchild', false, rows, pending, bindings);
+  reconcileTileRoot(anchor, 'unknown', undefined, rows, pending, bindings);
+  reconcileTileRoot(anchor, 'root', true, rows, pending, bindings);
+  assert.deepEqual([...pending], []);
+  assert.strictEqual(bindings.getSnapshot(), original);
+  assert.equal(parseSessionBindings(storage.getItem(SESSION_BINDINGS_KEY))[anchor], 'root');
+  reconcileTileRoot(anchor, 'promoted-root', true, rows, pending, bindings);
+  assert.equal(bindings.getSnapshot().targets[anchor], 'promoted-root');
+  bindings.dispose();
 });
 
 test('preset and workspace transitions remember the latest root independently for each card', () => {

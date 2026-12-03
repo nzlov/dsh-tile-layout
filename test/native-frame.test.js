@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isolateTileNavigation, isNativeFrameMessage, nativeFrameTarget, nativeFrameToken, nativeFrameUrl, nativeFrameLaunch, nativeSessionRoot, nativeReadyNeedsRetry, nativeTileColumns, queueNativeOpen, TILE_FRAME_CHANNEL, NATIVE_TILE_CHROME_CSS } from '../src/native-frame.js';
+import { installNativeTilePage, nativeFrameOpenCommand, queueNativeSessionSwitch, isolateTileNavigation, isNativeFrameMessage, nativeFrameTarget, nativeFrameToken, nativeFrameUrl, nativeFrameLaunch, nativeSessionRoot, nativeReadyNeedsRetry, nativeTileColumns, queueNativeOpen, TILE_FRAME_CHANNEL, NATIVE_TILE_CHROME_CSS } from '../src/native-frame.js';
 
 function makeStorage() {
   class Storage {
@@ -218,4 +218,152 @@ test('ready from a document-only refresh cannot overwrite a newer saved root wit
   assert.equal(nativeReadyNeedsRetry('blank-a', 'working-b', 'working-b'), false);
   assert.equal(nativeReadyNeedsRetry('blank-a', 'blank-a', 'blank-a'), false);
   assert.equal(nativeReadyNeedsRetry('blank-a', undefined, 'blank-a'), false);
+});
+
+test('open-session validates the exact parent, origin, channel, token, frozen launch and target IDs', () => {
+  const frameParent = {}, origin = 'https://gui.test';
+  const launch = { token: 'token', sessionId: 'root' };
+  const data = { channel: TILE_FRAME_CHANNEL, ...launch, type: 'open-session', targetSessionId: 'nested', parentSessionId: 'child' };
+  const event = { source: frameParent, origin, data };
+  const check = candidate => nativeFrameOpenCommand(candidate, frameParent, origin, launch);
+  assert.deepEqual(check(event), { targetSessionId: 'nested', parentSessionId: 'child' });
+  assert.equal(check({ ...event, source: {} }), undefined);
+  assert.equal(check({ ...event, origin: 'https://other.test' }), undefined);
+  for (const invalid of [
+    { channel: 'wrong' }, { token: 'old' }, { sessionId: 'other' }, { type: 'navigate' },
+    { targetSessionId: ' ' }, { targetSessionId: 12 }, { parentSessionId: 'nested' }, { parentSessionId: {} },
+  ]) assert.equal(check({ ...event, data: { ...data, ...invalid } }), undefined);
+  assert.deepEqual(check({ ...event, data: { ...data, targetSessionId: 'root', parentSessionId: undefined } }),
+    { targetSessionId: 'root', parentSessionId: undefined });
+});
+
+test('a switch queues until ready, keeps the latest target, and acknowledges the already selected session', () => {
+  const tasks = [], events = [];
+  let ready = false, current = 'root';
+  const switches = queueNativeSessionSwitch({
+    isReady: () => ready,
+    currentId: () => current,
+    prepare: ({ targetSessionId }) => { events.push(['prepare', targetSessionId]); },
+    open: target => {
+      events.push(['open', target]); current = target;
+      switches.request({ targetSessionId: target });
+    },
+    sync: target => events.push(['sync', target]),
+    onError: assert.fail,
+  }, task => tasks.push(task));
+  switches.request({ targetSessionId: 'child' });
+  switches.request({ targetSessionId: 'sibling' });
+  assert.equal(tasks.length, 0);
+  ready = true;
+  switches.check(); switches.check();
+  assert.equal(tasks.length, 1);
+  switches.request({ targetSessionId: 'nested' });
+  tasks.shift()();
+  assert.deepEqual(events, [['prepare', 'nested'], ['open', 'nested']]);
+  assert.equal(tasks.length, 1);
+  tasks.shift()();
+  assert.deepEqual(events.at(-1), ['sync', 'nested']);
+});
+
+test('late or disposed address discovery cannot replace the latest session', async () => {
+  const opened = [], errors = [];
+  let resolve, reject, ready = true;
+  const switches = queueNativeSessionSwitch({
+    isReady: () => ready,
+    currentId: () => 'unrelated',
+    prepare: ({ targetSessionId }) => targetSessionId === 'root'
+      ? undefined : new Promise((accept, refuse) => { resolve = accept; reject = refuse; }),
+    open: target => opened.push(target),
+    sync: assert.fail,
+    onError: error => errors.push(error.message),
+  });
+  switches.request({ targetSessionId: 'nested' });
+  await Promise.resolve();
+  const completeNested = resolve;
+  switches.request({ targetSessionId: 'root' });
+  await Promise.resolve();
+  completeNested();
+  await Promise.resolve();
+  assert.deepEqual(opened, ['root']);
+  switches.request({ targetSessionId: 'missing' });
+  await Promise.resolve();
+  reject(new Error('unavailable'));
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(errors, ['unavailable']);
+  switches.request({ targetSessionId: 'wait' });
+  await Promise.resolve();
+  ready = false;
+  resolve();
+  await Promise.resolve();
+  ready = true;
+  switches.check();
+  await Promise.resolve();
+  switches.dispose();
+  resolve();
+  await Promise.resolve();
+  assert.deepEqual(opened, ['root']);
+});
+
+test('the embedded bridge opens the requested IDs, reports committed navigation, and syncs the current ID', async () => {
+  const win = new EventTarget();
+  const messages = [], opened = [], refreshed = [], disposers = [];
+  const origin = 'https://gui.test';
+  const launch = { sessionId: 'root', token: 'launch-token' };
+  const parent = { postMessage: (data, targetOrigin) => { assert.equal(targetOrigin, origin); messages.push(data); } };
+  Object.assign(win, { parent, location: { origin } });
+  const rows = { root: { origin: 'user' }, child: { origin: 'subagent' } };
+  const binding = { key: 'root' };
+  let NativeStatus;
+  const ctx = {
+    sessions: {
+      list: { getSnapshot: () => ({ phase: 'ready', byId: rows }), subscribe: () => () => {} },
+      subagentAddress: id => id === 'grandchild' && refreshed.length ? { mode: 'continuable' } : undefined,
+      async refreshProjections(id) { refreshed.push(id); },
+    },
+    get: () => ({ adapter: { current: { getSnapshot: () => binding } } }),
+    uiWorkspace: { openSession(id) { opened.push(id); binding.key = id; } },
+    effect(install, name) {
+      if (name === 'tile layout: native navigation bridge') disposers.push(install());
+    },
+    slots: {
+      inject: (_slot, register) => register(), entriesOfSlot: () => [],
+      register: (_info, Component) => { NativeStatus = Component; },
+    },
+  };
+  installNativeTilePage(ctx, {
+    useSyncExternalStore: (_subscribe, getSnapshot) => getSnapshot(),
+    useLayoutEffect: callback => callback(),
+  }, win, launch);
+  function select(targetSessionId, parentSessionId, source = parent) {
+    win.dispatchEvent(Object.assign(new Event('message'), {
+      source, origin,
+      data: { channel: TILE_FRAME_CHANNEL, ...launch, type: 'open-session', targetSessionId, parentSessionId },
+    }));
+  }
+  select('ignored', undefined, {});
+  select('grandchild', 'child');
+  await Promise.resolve();
+  assert.deepEqual(opened, []);
+  NativeStatus({});
+  await Promise.resolve(); await Promise.resolve();
+  assert.deepEqual(refreshed, ['child']);
+  assert.deepEqual(opened, ['grandchild']);
+  assert.equal(messages.at(-1).type, 'ready');
+  NativeStatus({});
+  assert.deepEqual(messages.at(-1), {
+    channel: TILE_FRAME_CHANNEL, ...launch, type: 'navigate',
+    currentSessionId: 'grandchild', nextSessionId: 'grandchild', isRootSession: false,
+  });
+  select('root');
+  await Promise.resolve();
+  NativeStatus({});
+  assert.equal(messages.at(-1).nextSessionId, 'root');
+  assert.equal(messages.at(-1).isRootSession, true);
+  const count = messages.length;
+  select('root');
+  await Promise.resolve();
+  assert.equal(messages.length, count + 1);
+  assert.equal(messages.at(-1).nextSessionId, 'root');
+  assert.deepEqual(opened, ['grandchild', 'root']);
+  disposers.forEach(dispose => dispose());
 });

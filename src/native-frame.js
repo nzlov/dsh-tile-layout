@@ -64,6 +64,16 @@ export function isNativeFrameMessage(event, frameWindow, origin, token, sessionI
     && (sessionId === undefined || event.data.sessionId === sessionId);
 }
 
+const validNativeSessionId = id => typeof id === 'string' && id.trim().length > 0;
+
+export function nativeFrameOpenCommand(event, parent, origin, launch) {
+  if (!isNativeFrameMessage(event, parent, origin, launch.token, launch.sessionId)) return undefined;
+  const { type, targetSessionId, parentSessionId } = event.data;
+  if (type !== 'open-session' || !validNativeSessionId(targetSessionId)
+    || (parentSessionId !== undefined && (!validNativeSessionId(parentSessionId) || parentSessionId === targetSessionId))) return undefined;
+  return { targetSessionId, parentSessionId };
+}
+
 export function nativeSessionRoot(snapshot, id) {
   if (typeof id !== 'string' || !snapshot?.byId || !Object.hasOwn(snapshot.byId, id)) return undefined;
   const row = snapshot.byId[id];
@@ -164,16 +174,73 @@ export function queueNativeOpen(read, open, schedule = queueMicrotask) {
   return { check, dispose: () => { stopped = true; } };
 }
 
+export function queueNativeSessionSwitch({ isReady, currentId, prepare, open, sync, onError }, schedule = queueMicrotask) {
+  let desired, started, queued = false, disposed = false;
+  function check() {
+    if (disposed || !isReady() || queued || !desired || desired === started) return;
+    queued = true;
+    schedule(() => {
+      queued = false;
+      if (disposed || !isReady() || !desired || desired === started) return;
+      const request = started = desired;
+      const { targetSessionId } = request;
+      const fail = error => {
+        if (disposed || desired !== request) return;
+        desired = undefined;
+        onError(error);
+      };
+      const apply = () => {
+        if (disposed || desired !== request) return;
+        if (!isReady()) { started = undefined; return; }
+        if (currentId() === targetSessionId) sync(targetSessionId);
+        else open(targetSessionId);
+        if (desired === request) desired = undefined;
+      };
+      try {
+        const preparing = currentId() !== targetSessionId && prepare(request);
+        if (preparing) void Promise.resolve(preparing).then(apply).catch(fail);
+        else apply();
+      } catch (error) { fail(error); }
+    });
+  }
+  return {
+    request(request) { desired = request; check(); },
+    check,
+    dispose() { disposed = true; desired = undefined; },
+  };
+}
+
 export function installNativeTilePage(ctx, React, win, target) {
   let ready = false, currentSessionId = target.sessionId, currentIsRootSession, failed = false;
+  const current = ctx.get('uiSession')?.adapter.current;
+  if (!current) throw new Error('Native session scope is unavailable');
+  function rootStatus(snapshot, id) {
+    return ctx.sessions.subagentAddress?.(id) ? false : nativeSessionRoot(snapshot, id);
+  }
+  const switching = queueNativeSessionSwitch({
+    isReady: () => ready,
+    currentId: () => current.getSnapshot().key,
+    prepare: ({ targetSessionId, parentSessionId }) => {
+      // The outer page may have loaded a catalog this iframe has never read.
+      if (!parentSessionId) return;
+      const address = ctx.sessions.subagentAddress?.(targetSessionId);
+      if (!address || address.mode === 'unknown') return ctx.sessions.refreshProjections(parentSessionId);
+    },
+    open: id => ctx.uiWorkspace.openSession(id),
+    sync: id => send('navigate', { nextSessionId: id }),
+    onError: error => {
+      console.warn('[dsh-tile-layout] Could not switch native session', error);
+      send('open-error');
+    },
+  });
   const send = (type, extra = {}) => {
     if (type === 'ready') { ready = true; failed = false; }
     if (type === 'error') { failed = true; ready = false; }
     if (type === 'navigate') {
       currentSessionId = extra.nextSessionId;
-      currentIsRootSession = nativeSessionRoot(ctx.sessions.list.getSnapshot(), currentSessionId);
+      currentIsRootSession = rootStatus(ctx.sessions.list.getSnapshot(), currentSessionId);
     } else if (type === 'ready') {
-      const hint = nativeSessionRoot(ctx.sessions.list.getSnapshot(), currentSessionId);
+      const hint = rootStatus(ctx.sessions.list.getSnapshot(), currentSessionId);
       if (hint !== undefined) currentIsRootSession = hint;
     }
     if (typeof extra.isRootSession === 'boolean') currentIsRootSession = extra.isRootSession;
@@ -181,19 +248,24 @@ export function installNativeTilePage(ctx, React, win, target) {
       channel: TILE_FRAME_CHANNEL, token: target.token, type, sessionId: target.sessionId,
       currentSessionId, ...extra, isRootSession: currentIsRootSession,
     }, win.location.origin);
+    if (type === 'ready') switching.check();
   };
   ctx.effect(() => installNativeTileChrome(win), 'tile layout: embedded shell chrome');
   ctx.effect(() => {
-    function probe(event) {
-      if (event.source !== win.parent || event.origin !== win.location.origin
-        || event.data?.channel !== TILE_FRAME_CHANNEL || event.data.token !== target.token
+    function message(event) {
+      const request = nativeFrameOpenCommand(event, win.parent, win.location.origin, target);
+      if (request) { switching.request(request); return; }
+      if (!isNativeFrameMessage(event, win.parent, win.location.origin, target.token)
         || event.data.type !== 'probe') return;
       if (ready) send('ready');
       else if (failed) send('error');
     }
-    win.addEventListener('message', probe);
-    return () => win.removeEventListener('message', probe);
-  }, 'tile layout: repeatable readiness handshake');
+    win.addEventListener('message', message);
+    return () => {
+      switching.dispose();
+      win.removeEventListener('message', message);
+    };
+  }, 'tile layout: native navigation bridge');
   ctx.effect(() => isolateTileNavigation(win.Storage.prototype, win.localStorage, target.sessionId),
     'tile layout: isolate embedded navigation');
   ctx.effect(() => {
@@ -213,14 +285,12 @@ export function installNativeTilePage(ctx, React, win, target) {
   }, 'tile layout: native main session');
   // A committed native shell is the readiness boundary, not iframe load or
   // the return from openSession. Do not expose a restored, unrelated session.
-  const current = ctx.get('uiSession')?.adapter.current;
-  if (!current) throw new Error('Native session scope is unavailable');
   let bound = false, last = target.sessionId, lastRoot;
   function NativeStatus({ useStore }) {
     const layout = useStore?.(state => state.layoutInfo);
     const binding = React.useSyncExternalStore(current.subscribe, current.getSnapshot);
     const sessionList = React.useSyncExternalStore(ctx.sessions.list.subscribe, ctx.sessions.list.getSnapshot);
-    const isRootSession = nativeSessionRoot(sessionList, binding.key);
+    const isRootSession = rootStatus(sessionList, binding.key);
     React.useLayoutEffect(() => {
       // Keep the native left drawer genuinely closed, including after its
       // keyboard shortcut, so it cannot make the conversation inert offscreen.
@@ -304,10 +374,13 @@ export function nativeReadyNeedsRetry(loadSessionId, desiredSessionId, actualSes
 }
 
 export function createNativeFrame(React, Button) {
-  const { createElement: h, useEffect, useRef, useState } = React;
-  return function NativeFrame({ id, sessionId = id, title, t, onSwipe, onNavigate }) {
+  const { createElement: h, useEffect, useLayoutEffect, useRef, useState } = React;
+  return function NativeFrame({ id, sessionId = id, title, t, commands, onSwipe, onNavigate }) {
     const ref = useRef(null);
     const launch = useRef(null);
+    const readyLaunch = useRef(null);
+    const requested = useRef(null);
+    const [switchFailed, setSwitchFailed] = useState(false);
     const desiredSession = useRef(sessionId);
     desiredSession.current = sessionId;
     const callbacks = useRef({ onSwipe, onNavigate });
@@ -320,6 +393,29 @@ export function createNativeFrame(React, Button) {
     function requestReady() {
       if (launch.current) ref.current?.contentWindow?.postMessage({ channel: TILE_FRAME_CHANNEL, token: launch.current.token, type: 'probe' }, window.location.origin);
     }
+    function frameLoaded() {
+      readyLaunch.current = null;
+      requestReady();
+    }
+    function sendOpen() {
+      const load = launch.current;
+      const frame = ref.current?.contentWindow;
+      if (!requested.current || !frame || !load || readyLaunch.current !== load) return;
+      frame.postMessage({
+        channel: TILE_FRAME_CHANNEL, token: load.token, sessionId: load.sessionId, type: 'open-session',
+        ...requested.current,
+      }, window.location.origin);
+      requested.current = null;
+    }
+    useLayoutEffect(() => {
+      if (!commands) return;
+      commands.set(id, (targetSessionId, parentSessionId) => {
+        requested.current = { targetSessionId, parentSessionId };
+        setSwitchFailed(false);
+        sendOpen();
+      });
+      return () => commands.delete(id);
+    }, [commands, id]);
     useEffect(() => {
       const bounds = container.current?.getBoundingClientRect();
       if ((bounds && bounds.width > 0 && bounds.height > 0 && bounds.right > 0 && bounds.left < window.innerWidth
@@ -336,6 +432,7 @@ export function createNativeFrame(React, Button) {
       if (!activated) return;
       const load = launch.current;
       setStatus('loading');
+      setSwitchFailed(false);
       // Ready is a repeatable handshake. A cached frame may announce itself
       // before this listener commits; probe on load and briefly until confirmed.
       const heartbeat = window.setInterval(requestReady, 1000);
@@ -356,27 +453,38 @@ export function createNativeFrame(React, Button) {
           if (nativeReadyNeedsRetry(load.sessionId, desiredSession.current, actual)) {
             setStatus('loading'); retry(value => value + 1); return;
           }
+          readyLaunch.current = load;
           setStatus('ready');
           callbacks.current.onNavigate?.(actual, typeof data.isRootSession === 'boolean' ? data.isRootSession : undefined);
+          sendOpen();
         }
+        else if (data.type === 'open-error') setSwitchFailed(true);
         else if (data.type === 'error') { window.clearTimeout(timeout); window.clearInterval(heartbeat); setStatus('error'); }
         else if (data.type === 'reload') retry(value => value + 1);
         else if (data.type === 'swipe' && (data.direction === -1 || data.direction === 1)) callbacks.current.onSwipe?.(data.direction);
-        else if (data.type === 'navigate' && typeof data.nextSessionId === 'string' && data.nextSessionId) callbacks.current.onNavigate?.(data.nextSessionId,
-          typeof data.isRootSession === 'boolean' ? data.isRootSession : undefined);
+        else if (data.type === 'navigate' && validNativeSessionId(data.nextSessionId)) {
+          setSwitchFailed(false);
+          callbacks.current.onNavigate?.(data.nextSessionId, typeof data.isRootSession === 'boolean' ? data.isRootSession : undefined);
+        }
       }
       window.addEventListener('message', message);
       requestReady();
-      return () => { window.clearTimeout(timeout); window.clearInterval(heartbeat); window.removeEventListener('message', message); };
+      return () => {
+        if (readyLaunch.current === load) readyLaunch.current = null;
+        window.clearTimeout(timeout); window.clearInterval(heartbeat);
+        window.removeEventListener('message', message);
+      };
     }, [id, attempt, activated]);
     return h('div', { ref: container, className: 'dsh-st-native-frame', 'aria-busy': status === 'loading' || undefined },
       activated && h('iframe', {
-        key: `${id}:${attempt}`, ref, title, name: `dsh-tile-layout:${id}`, onLoad: requestReady,
+        key: `${id}:${attempt}`, ref, title, name: `dsh-tile-layout:${id}`, onLoad: frameLoaded,
         src: nativeFrameUrl(window.location.href, launch.current.sessionId, launch.current.token),
         'data-dsh-tile-layout': launch.current.sessionId, 'data-dsh-tile-token': launch.current.token,
         allow: 'clipboard-read; clipboard-write; fullscreen; display-capture',
         className: status === 'ready' ? 'dsh-st-frame-ready' : undefined,
       }),
+      switchFailed && status === 'ready' && h('div', { className: 'dsh-st-switch-error', role: 'status' },
+        t('loadError'), h(Button, { label: t('done'), onClick: () => setSwitchFailed(false) }, t('done'))),
       status !== 'ready' && h('div', { className: 'dsh-st-frame-state', role: 'status' },
         h('span', null, t(status === 'loading' ? 'loading' : 'nativeLoadError')),
         status !== 'loading' && h(Button, { onClick: () => retry(value => value + 1) }, t('retry'))));
