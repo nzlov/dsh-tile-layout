@@ -52,7 +52,9 @@ export function createTileLineage(React, createPortal, { IconCheckOutlineRegular
         const activity = t(node.external ? 'subagentExternal' : lineageStatusLabels[node.status]);
         const secondary = [node.detail, node.external ? activity : '', migration ? t('subagentMigration') : '']
           .filter(Boolean).join(' · ');
-        const open = () => { if (!node.external) select(node.id, node.parentId); };
+        const open = () => {
+          if (!node.external) select({ childSessionId: node.id, parentSessionId: node.parentId, mode: node.mode });
+        };
         return h('div', { key: node.id, className: 'dsh-st-lineage-node' },
           h('div', {
             role: 'treeitem', className: 'dsh-st-lineage-item', tabIndex: node.external ? -1 : 0,
@@ -190,30 +192,11 @@ export function createTileLineage(React, createPortal, { IconCheckOutlineRegular
         event.preventDefault();
         close(menuRef.current?.contains(document.activeElement));
       }
-      function enterFrame() { close(); }
       document.addEventListener('pointerdown', pointerDown, true);
       document.addEventListener('keydown', dismiss);
-      const detach = Array.from(document.querySelectorAll('iframe[data-dsh-tile-layout]'), frame => {
-        let inner;
-        function listen() {
-          inner?.removeEventListener('pointerdown', enterFrame, true);
-          inner?.removeEventListener('keydown', dismiss);
-          inner = frame.contentDocument;
-          inner?.addEventListener('pointerdown', enterFrame, true);
-          inner?.addEventListener('keydown', dismiss);
-        }
-        frame.addEventListener('load', listen);
-        listen();
-        return () => {
-          frame.removeEventListener('load', listen);
-          inner?.removeEventListener('pointerdown', enterFrame, true);
-          inner?.removeEventListener('keydown', dismiss);
-        };
-      });
       return () => {
         document.removeEventListener('pointerdown', pointerDown, true);
         document.removeEventListener('keydown', dismiss);
-        detach.forEach(remove => remove());
       };
     }, [trigger]);
 
@@ -316,13 +299,17 @@ export function createTileLineage(React, createPortal, { IconCheckOutlineRegular
         h('path', { d: switcherPath, stroke: 'currentColor', strokeWidth: 1.5 }))),
       open && h(TileCatalogMenu, {
         id, rootId: segment.parentId, selectedId: displayedId, trigger, focusIntent, close, cancelClose, scheduleClose: endHover,
-        select: (target, parent) => { close(true); navigate(target, parent); },
+        select: target => { close(true); navigate(target); },
         sessions, useSessions, useSessionStatus, t,
       }));
   }
 
-  return function TileLineage({ sessionId, displayedId, byId, workspaceOf, title, t, sessions, useSessions, useSessionStatus, navigate }) {
-    const { chain, incomplete } = useMemo(() => tileLineage(byId, sessionId, displayedId), [byId, sessionId, displayedId]);
+  return function TileLineage({ sessionId, displayedId, workspaceOf, title, t, sessions, useSessions, useSessionStatus, navigate }) {
+    const { chain, incomplete } = useSessions(state => tileLineage(state.byId, sessionId, displayedId),
+      (a, b) => a.incomplete === b.incomplete && a.chain.length === b.chain.length && a.chain.every((part, i) => {
+        const other = b.chain[i];
+        return part.id === other.id && part.title === other.title && part.child === other.child && part.parentId === other.parentId;
+      }));
     useEffect(() => {
       if (incomplete) void sessions.refreshProjections(sessionId).catch(error =>
         console.warn('[dsh-tile-layout] Could not refresh the tile session lineage', error));

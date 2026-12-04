@@ -1,7 +1,14 @@
+import { createTileHostCompat } from './host-compat.js';
+import { createNativeTileComponents, TILE_SESSION_SLOT, TILE_PANE_SLOT } from './native-pane.js';
 import { createTileLineage } from './lineage-view.js';
 
+function newTileAnchor() {
+  return 'tile:' + (globalThis.crypto?.randomUUID?.()
+    ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+}
+
 export function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
-  const { createElement: h, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
+  const { createElement: h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
   const panel = 'dsh-tile-layout';
   const mobileQuery = '(max-width: 767px), (max-width: 950px) and (pointer: coarse)';
   const Splitter = createSplitter(React);
@@ -41,8 +48,8 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
       h('span', null, text), retry && h(Button, { className: 'dsh-st-secondary', onClick: retry }, t('retry')));
   }
   function canSwipe(target, boundary) {
-    if (!(target instanceof Element)
-      || target.closest('a,button,input,textarea,select,[contenteditable],[role=button],[role=menu],pre,table,.dsh-st-dock,.dsh-st-tabs')) return false;
+    if (!(target instanceof Element) || !boundary.contains(target)
+      || target.closest('a,button,input,textarea,select,[contenteditable],[role=button],[role=menu],pre,table,[data-tile-rightbar],[data-conversation-tabs]')) return false;
     for (let node = target; node && node !== boundary; node = node.parentElement) {
       if (node.scrollWidth > node.clientWidth + 3 && /auto|scroll/.test(getComputedStyle(node).overflowX)) return false;
     }
@@ -52,9 +59,6 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
   return {
     inject: ['slots', 'layout', 'locale', 'sessions', 'uiWorkspace', 'workspaces'],
     apply(ctx) {
-      const embedded = nativeFrameTarget(window);
-      if (embedded) { installNativeTilePage(ctx, React, window, embedded); return; }
-      const NativeFrame = createNativeFrame(React, Button);
       let store, sizes, bindings;
       ctx.effect(() => {
         store = createOrderStore(() => window.localStorage, window);
@@ -62,6 +66,22 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
         bindings = createSessionBindingStore(() => window.localStorage, window);
         return () => { store.dispose(); sizes.dispose(); bindings.dispose(); };
       }, `${panel}: browser preferences`);
+      const compat = createTileHostCompat(ctx, window, panel);
+      ctx.effect(compat.install, `${panel}: native host compatibility`);
+      // Installed client modules get a Cordis Context. The dynamic package
+      // facade has no inject verb, so optional bridges can remain dormant there.
+      if ('inject' in ctx) {
+        ctx.inject(['sidebarRight'], scope => {
+          scope.effect(() => compat.bindRightbar(scope.sidebarRight), `${panel}: rightbar compatibility`);
+        });
+        ctx.inject(['inputTriggers'], scope => {
+          scope.effect(() => compat.bindInputTriggers(scope.inputTriggers), `${panel}: input warm compatibility`);
+        });
+        ctx.inject(['remote', 'remote.commands'], scope => {
+          scope.effect(() => compat.bindCommands(scope), `${panel}: command list compatibility`);
+        });
+      }
+      const { TileCard, ScopedPane } = createNativeTileComponents(React, ctx, compat, bindings, { Button, PaneMessage, TileLineage, statusLabels });
       ctx.effect(() => ctx.locale.register(panel, dictionaries), `${panel}: locales`);
       const label = ctx.locale.bind(panel);
       const useOrder = () => useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -71,7 +91,7 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
         // its storage events. Join against current preferences, not stale React.
         store.sync(); bindings.sync(); sizes.sync();
         const anchor = chooseSessionTile(store.getSnapshot().order, bindings.getSnapshot().targets, sessionId,
-          () => `tile:${nativeFrameToken()}`);
+          newTileAnchor);
         beforeAdd?.(anchor);
         bindings.bind(anchor, sessionId);
         store.prepend(anchor);
@@ -93,13 +113,13 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           }, h(Icon, { name: selected ? 'tilesSelected' : 'tiles' })));
       }
 
-      function Panel({ useSessions, useSessionStatus = () => undefined, useWorkspaces, t }) {
+      function Panel({ useSessions, useSessionStatus, useWorkspaces, t, SessionProvider, renderSlot }) {
+        const [manage, setManage] = useState(false);
         const { order, saveFailed } = useOrder();
         const { targets, saveFailed: bindingFailed } = useBindings();
-        const rootOf = id => tileSessionId(targets, id);
         const { sizing, saveFailed: sizingFailed } = useSyncExternalStore(sizes.subscribe, sizes.getSnapshot);
-        const ids = useSessions(state => state.ids);
-        const byId = useSessions(state => state.byId);
+        const ids = useSessions(state => manage ? state.ids : undefined);
+        const byId = useSessions(state => manage ? state.byId : undefined);
         const sessionPhase = useSessions(state => state.phase);
         const archivedIds = useWorkspaces(state => state.archivedSessionIds);
         const workspaceList = useWorkspaces(state => state.items);
@@ -112,10 +132,8 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
         }, [workspaceList]);
         const ready = sessionPhase === 'ready' && workspacePhase === 'ready';
         const rowOf = id => Object.hasOwn(byId, id) ? byId[id] : undefined;
-        const titleOf = id => rowOf(id)?.displayTitle || t('untitled');
         const availability = id => sessionAvailability(rowOf(id), archived.has(id), ready);
 
-        const [manage, setManage] = useState(false);
         const [newBusy, setNewBusy] = useState(false);
         const [newError, setNewError] = useState(false);
         const [revealId, setRevealId] = useState(null);
@@ -124,11 +142,9 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
         const [runStatus, setRunStatus] = useState('');
         const statuses = useSessionStatus(state => manage ? state : undefined);
         const [activeId, setActiveId] = useState(null);
-        const [frameSessions, setFrameSessions] = useState(() => Object.create(null));
-        const pendingRoots = useRef(new Map());
-        const frameCommands = useRef(new Map()).current;
         const [mobile, setMobile] = useState(() => window.matchMedia(mobileQuery).matches);
         const [viewport, setViewport] = useState({ width: 0, height: 0 });
+        const lastViewportWidth = useRef(0);
         const [preview, setPreview] = useState(null);
         const [dragging, setDragging] = useState(null);
         const [dragOver, setDragOver] = useState(null);
@@ -156,6 +172,7 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           const read = () => {
             const width = Math.max(0, element.clientWidth - 2 * TILE_GAP);
             const height = Math.max(0, element.clientHeight);
+            lastViewportWidth.current = width;
             setViewport(previous => width === previous.width && height === previous.height ? previous : { width, height });
           };
           read();
@@ -169,19 +186,65 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
         useEffect(() => {
           if (activeId !== current) setActiveId(current ?? null);
         }, [activeId, current]);
-        function navigate(offset) {
-          const target = order[index + offset];
-          if (target) setActiveId(target);
-        }
-        function retainDesktopWidths() {
+        const retainDesktopWidths = useCallback(() => {
           const currentSizing = sizes.getSnapshot().sizing;
           if (mobile) return currentSizing; // Never store a mobile projection.
-          const measuredWidth = Math.max(0, (gridWindowRef.current?.clientWidth ?? 0) - 2 * TILE_GAP) || viewport.width;
+          const measuredWidth = Math.max(0, (gridWindowRef.current?.clientWidth ?? 0) - 2 * TILE_GAP) || lastViewportWidth.current;
           if (measuredWidth <= 0) return currentSizing;
           const next = retainSessionWidths(currentSizing, store.getSnapshot().order, measuredWidth);
           if (next !== currentSizing) sizes.save(next);
           return next;
-        }
+        }, [mobile]);
+        const cardActions = useMemo(() => {
+          function endDrag() {
+            drag.current = null;
+            setDragging(null);
+            setDragOver(null);
+          }
+          return {
+            endDrag,
+            startDrag(anchor, event) {
+              drag.current = anchor;
+              setDragging(anchor);
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('application/x-dsh-tile-layout', anchor);
+            },
+            dragOver(anchor, event) {
+              if (!drag.current || drag.current === anchor) { setDragOver(null); return; }
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'move';
+              setDragOver(anchor);
+            },
+            drop(anchor, event) {
+              if (!drag.current) return;
+              event.preventDefault();
+              store.move(drag.current, anchor);
+              endDrag();
+            },
+            step(anchor, event) {
+              const { order } = store.getSnapshot();
+              const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -order.length, ArrowDown: order.length }[event.key];
+              if (offset === undefined) return;
+              event.preventDefault();
+              event.stopPropagation();
+              store.step(anchor, offset);
+              if (store.getSnapshot().order !== order) setRevealId(anchor);
+            },
+            navigate(anchor, offset) {
+              const { order } = store.getSnapshot();
+              const index = order.indexOf(anchor);
+              if (index >= 0 && order[index + offset]) setActiveId(order[index + offset]);
+            },
+            remove(anchor) {
+              const { order } = store.getSnapshot();
+              const index = order.indexOf(anchor);
+              if (index < 0) return;
+              retainDesktopWidths();
+              setActiveId(active => (active ?? order[0]) === anchor ? order[index + 1] ?? order[index - 1] ?? null : active);
+              store.toggle(anchor);
+            },
+          };
+        }, [retainDesktopWidths]);
         function prepareAddedWidth(id) {
           const saved = retainDesktopWidths();
           if (mobile || Object.hasOwn(saved.paneWidths ?? {}, id)) return;
@@ -191,28 +254,9 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           const anchor = joinSession(sessionId, prepareAddedWidth);
           setActiveId(anchor); setRevealId(anchor);
         }
-        function frameNavigated(anchor, next, rootHint) {
-          if (!store.getSnapshot().order.includes(anchor)) return;
-          setFrameSessions(old => old[anchor] === next ? old : Object.assign(Object.create(null), old, { [anchor]: next }));
-          const liveRows = ctx.sessions.list.getSnapshot().byId;
-          reconcileTileRoot(anchor, next, rootHint, liveRows, pendingRoots.current, bindings);
-        }
-        useEffect(() => {
-          for (const [anchor, next] of pendingRoots.current) {
-            if (!order.includes(anchor)) { pendingRoots.current.delete(anchor); continue; }
-            if (!Object.hasOwn(byId, next)) continue;
-            reconcileTileRoot(anchor, next, undefined, byId, pendingRoots.current, bindings);
-          }
-        }, [byId, order]);
         function toggle(id) {
-          const present = store.getSnapshot().order.includes(id);
-          if (present) {
-            retainDesktopWidths();
-            if (id === current) setActiveId(order[index + 1] ?? order[index - 1] ?? null);
-            store.toggle(id);
-          } else {
-            addSession(id);
-          }
+          if (store.getSnapshot().order.includes(id)) cardActions.remove(id);
+          else addSession(id);
         }
         function showManage() {
           if (createPending.current) return;
@@ -239,7 +283,8 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           const include = (order, targets) => {
             for (const anchor of order) {
               occupied.add(anchor); occupied.add(tileSessionId(targets, anchor));
-              if (typeof frameSessions[anchor] === 'string') occupied.add(frameSessions[anchor]);
+              const display = compat.displayedSessionOf(anchor);
+              if (display) occupied.add(display);
             }
           };
           include(store.getSnapshot().order, bindings.getSnapshot().targets);
@@ -247,7 +292,6 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           // React stores yet when the previous holder releases the lock.
           try { include(parseOrder(window.localStorage.getItem(STORAGE_KEY)),
             parseSessionBindings(window.localStorage.getItem(SESSION_BINDINGS_KEY))); } catch { /* Memory state still protects this tab. */ }
-          for (const target of pendingRoots.current.values()) occupied.add(target);
           return occupied;
         }
         async function createSession() {
@@ -271,7 +315,7 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
             if (mounted.current) setNewBusy(false);
           }
         }
-        useEffect(() => {
+        useLayoutEffect(() => {
           if (!revealId || mobile || manage) return;
           const element = Array.from(gridWindowRef.current?.querySelectorAll('[data-tile-session]') ?? [])
             .find(node => node.dataset.tileSession === revealId);
@@ -281,11 +325,6 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
             setRevealId(null);
           }
         }, [revealId, mobile, manage, order]);
-        function endDrag() {
-          drag.current = null;
-          setDragging(null);
-          setDragOver(null);
-        }
         function onTouchStart(event) {
           touch.current = null;
           if (!mobile || event.touches.length !== 1 || !canSwipe(event.target, event.currentTarget)) return;
@@ -298,12 +337,9 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           if (!start || event.touches.length) return;
           const point = Array.from(event.changedTouches).find(value => value.identifier === start.id);
           const direction = point && swipeDirection(point.clientX - start.x, point.clientY - start.y);
-          if (direction) navigate(direction);
+          if (direction) cardActions.navigate(current, direction);
         }
         const visible = mobile ? (current ? [current] : []) : order;
-        // Moving an iframe's DOM subtree reloads its browsing context. Keep
-        // desktop DOM order stable; only gridColumn follows the user's order.
-        const rendered = mobile ? visible : visible.slice().sort();
         const project = projectFilter === 'unassigned' || workspaceList.some(item => `workspace:${item.workspaceId}` === projectFilter)
           ? projectFilter : '';
         const choices = manage ? filterSessionPickerChoices(sessionPickerChoices(order, targets, ids, byId, archived, ready), {
@@ -429,70 +465,28 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
             tabIndex: originalGeometry.scrolls && !mobile ? 0 : undefined,
             'aria-label': originalGeometry.scrolls && !mobile ? t('scrollStrip') : undefined,
             role: originalGeometry.scrolls && !mobile ? 'region' : undefined,
+            onTouchStart, onTouchEnd, onTouchCancel: () => { touch.current = null; },
           },
             h('div', { className: 'dsh-st-grid', style: tracks },
-            rendered.map(id => {
-              const position = visible.indexOf(id);
-               const sessionId = rootOf(id);
-               const displayedId = frameSessions[id] ?? sessionId;
-               const title = titleOf(displayedId);
-              const live = typeof frameSessions[id] === 'string';
-               const notReady = live ? null : availability(sessionId);
-              const locked = !live && (notReady === 'loading' || (notReady === null && workspacePhase !== 'ready'));
-              return h('article', {
-                key: id, className: 'dsh-st-pane', 'data-tile-session': id, 'data-dragging': dragging === id || undefined,
-                'data-drop': dragOver === id || undefined, 'aria-label': title,
-                style: measured ? { gridColumn: 2 * (position % columns) + 1, gridRow: 2 * Math.floor(position / columns) + 1 } : undefined,
-                onTouchStart, onTouchEnd, onTouchCancel: () => { touch.current = null; },
-                onDragOver: event => {
-                  if (!drag.current || drag.current === id) { setDragOver(null); return; }
-                  event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDragOver(id);
-                },
-                onDrop: event => {
-                  if (!drag.current) return;
-                  event.preventDefault(); store.move(drag.current, id); endDrag();
-                },
-              },
-              h('div', { className: 'dsh-st-pane-head' },
-                !mobile && order.length > 1 && h(Button, {
-                  className: 'dsh-st-grip', icon: 'grip', label: t('drag'), draggable: true,
-                  onDragStart: event => {
-                    drag.current = id; setDragging(id);
-                    event.dataTransfer.effectAllowed = 'move';
-                    event.dataTransfer.setData('application/x-dsh-tile-layout', id);
-                  },
-                  onDragEnd: endDrag,
-                  onKeyDown: event => {
-                    const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[event.key];
-                    if (offset === undefined) return;
-                    event.preventDefault(); event.stopPropagation(); store.step(id, offset);
-                  },
-                }),
-                h(TileLineage, {
-                  sessionId, displayedId, byId, workspaceOf, title, t, sessions: ctx.sessions, useSessions, useSessionStatus,
-                  navigate: (next, parent) => frameCommands.get(id)?.(next, parent),
-                }),
-                mobile && order.length > 1 && h('span', { className: 'dsh-st-mobile-nav' },
-                  h(Button, { icon: 'prev', label: t('prev'), disabled: index === 0, onClick: () => navigate(-1) }),
-                  h(Button, { icon: 'next', label: t('next'), disabled: index >= order.length - 1, onClick: () => navigate(1) })),
-                (notReady === null || notReady === 'migration') && h(Button, {
-                  icon: 'open', label: t('open'), onClick: () => ctx.uiWorkspace.openSession(displayedId),
-                }),
-                h(Button, { icon: 'close', label: t('remove'), onClick: () => toggle(id) })),
-              h('div', { className: 'dsh-st-pane-body' },
-                locked || notReady
-                  ? h(PaneMessage, { text: t(locked ? 'loading' : notReady), busy: locked, t })
-                  : h(NativeFrame, {
-                    id, sessionId, title, t, commands: frameCommands, onSwipe: direction => { if (mobile) navigate(direction); },
-                    onNavigate: (next, rootHint) => frameNavigated(id, next, rootHint),
-                  })));
-            }),
+             order.map((anchor, position) => h(TileCard, {
+               key: anchor, anchor, mobile, hidden: mobile && anchor !== current, modal: manage, scrollRoot: gridWindowRef,
+               position, measured, dragging: dragging === anchor, drop: dragOver === anchor, actions: cardActions,
+               reorderable: order.length > 1, canGoBack: mobile && position > 0, canGoForward: mobile && position < order.length - 1,
+               workspaceOf, archived, ready, t, useSessions, useSessionStatus, SessionProvider, renderSlot,
+             })),
             measured && Array.from({ length: columns }, (_, index) => columnGrip(index)))))));
 
       }
 
       ctx.slots.inject('main', function* () {
-        yield ctx.slots.register({ name: 'main', key: panel, locale: panel }, Panel);
+        yield ctx.slots.register({
+          name: 'main', key: panel, locale: panel,
+          children: { [TILE_SESSION_SLOT]: { kind: 'single', scope: 'session' } },
+        }, Panel);
+        yield ctx.slots.register({
+          name: TILE_SESSION_SLOT, children: { [TILE_PANE_SLOT]: { kind: 'single', scope: 'session' } },
+        }, ScopedPane);
+        yield compat.bridge(TILE_SESSION_SLOT, ScopedPane);
         // Restore only after main exists. Reverse disposal unsubscribes before
         // removing the entry, so HMR cannot clear the saved active-page flag.
         yield rememberTilePanel(ctx.layout, () => window.sessionStorage, panel);

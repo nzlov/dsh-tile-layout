@@ -20,7 +20,7 @@ export function tileLineage(byId, rootSessionId, displayedId) {
 
   const incomplete = chain[0]?.id !== rootSessionId;
   if (incomplete) {
-    // Keep the saved root reachable while the iframe's child metadata arrives.
+    // Keep the saved root reachable while the child metadata arrives.
     const root = { id: rootSessionId, title: lineageRow(byId, rootSessionId)?.displayTitle };
     if (chain[0]?.child) {
       const first = chain[0];
@@ -86,7 +86,7 @@ export function tileCatalogTree(snapshot, statuses, rootId, expanded, ancestors 
       : !external && summary?.projectionValues?.subagentTiming?.lastTurnCompleted === true ? 'done' : 'idle';
     const name = entry.name || entry.id;
     nodes.push({
-      id: entry.id, parentId: rootId, external, status, summary, expandable, branch,
+      id: entry.id, parentId: rootId, mode: entry.mode, external, status, summary, expandable, branch,
       title: entry.label || summary?.displayTitle || name,
       detail: name,
       childState: childCatalog?.state,

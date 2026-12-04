@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Tile Layout",
-    "description": "Open a dedicated panel from the sidebar. Choose sessions there or use the icon in a session header. Drag to reorder and resize, or scroll horizontally on desktop. Swipe between sessions on mobile. Each tile uses the full native conversation page, including its header, menus, plugins and right sidebar."
+    "description": "Open a dedicated panel from the sidebar. Choose sessions there or use the icon in a session header. Drag to reorder and resize, or scroll horizontally on desktop. Swipe between sessions on mobile. Tiles share one page and use native conversation controls, menus, plugins and per-session right sidebars."
   },
   "ui": {
     "title": "Tile Layout",
@@ -56,7 +56,9 @@
     "noSessions": "No sessions available to add",
     "loading": "Loading sessions…",
     "loadError": "This session could not be opened.",
-    "nativeLoadError": "The full conversation page could not load. Retry, or open it in the main page from the tile toolbar.",
+    "nativeLoadError": "Could not load this conversation. Retry, or open it in the main conversation from the tile toolbar.",
+    "openRightbar": "Open this conversation’s right sidebar",
+    "rightbarUnavailable": "This conversation’s right sidebar is unavailable",
     "retry": "Retry",
     "unavailable": "This session is unavailable. You can still remove it from your tiles.",
     "archived": "This session is archived. Unarchive it to use it here again.",

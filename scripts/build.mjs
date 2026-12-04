@@ -1,7 +1,7 @@
 import { readFile, writeFile } from 'node:fs/promises';
 const root = new URL('../', import.meta.url);
 const load = name => readFile(new URL(name, root), 'utf8');
-const modules = ['state', 'resize', 'layout', 'native-frame', 'lineage', 'lineage-view', 'view'];
+const modules = ['state', 'resize', 'layout', 'host-compat', 'native-pane', 'lineage', 'lineage-view', 'view'];
 const [manifest, sources, css, en, zh] = await Promise.all([
   load('package.json'), Promise.all(modules.map(name => load(`src/${name}.js`))),
   load('src/style.css'), load('locale/en.json'), load('locale/zh.json'),

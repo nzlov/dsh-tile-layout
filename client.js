@@ -176,8 +176,7 @@ async function createDefaultTileSession(ctx, getOccupied = () => new Set(), opti
   return id;
 }
 
-// sessionStorage is tab-local. Embedded native pages return before installing
-// this policy, so their normal Session navigation cannot overwrite the marker.
+// sessionStorage restores the active panel independently in each tab.
 function rememberTilePanel(layout, getStorage, panelId) {
   let restore = false;
   try { restore = getStorage().getItem(PANEL_VIEW_KEY) === '1'; } catch { /* Memory-only navigation remains usable. */ }
@@ -641,496 +640,1282 @@ function createSplitter(React) {
   };
 }
 
+const tileSlotSpecs = {
+  'conversation.header': { kind: 'single', scope: 'session-maybe' },
+  'rightbar.session': { kind: 'single', scope: 'session' },
+};
 
-// Each pane runs the existing, authenticated DSH page in its own browser realm.
-// No copied header, Slot ownership bypass, or replacement Sidebar controller.
-const TILE_FRAME_PARAM = 'dshTileSession';
-const TILE_FRAME_CHANNEL = 'dsh-tile-layout:native:v1';
-
-function nativeFrameUrl(href, sessionId, token) {
-  const url = new URL(href);
-  url.hash = '';
-  // Reuse this server/path, not auth or inspector parameters from the outer URL.
-  url.search = '';
-  url.searchParams.set(TILE_FRAME_PARAM, sessionId);
-  url.searchParams.set('dshTileToken', token);
-  return url.href;
+function bridgeTileSlots(slots, slotName, component, report) {
+  const disposers = [];
+  for (const [name, spec] of Object.entries(tileSlotSpecs)) {
+    let restore;
+    function reconcile() {
+      try {
+        if (!slots.entriesOfSlot(name).length) {
+          restore?.();
+          restore = undefined;
+          throw new Error(`Missing slot: ${name}`);
+        }
+        if (restore) return;
+        const entry = slots.entriesOfSlot(slotName).find(candidate => candidate.component === component);
+        const children = entry?.children;
+        if (!children || Object.isFrozen(entry) || Object.isFrozen(children)) throw new Error('Slot entry is read-only or missing');
+        if (name in children) throw new Error(`Already authorized: ${name}`);
+        const original = Object.getOwnPropertyDescriptor(children, name);
+        // RC.5 checks by key when rendering and enumerates owned declarations on release.
+        Object.defineProperty(children, name, { value: spec, writable: true, configurable: true });
+        restore = () => {
+          if (Object.getOwnPropertyDescriptor(children, name)?.value !== spec) return;
+          if (original) Object.defineProperty(children, name, original);
+          else delete children[name];
+        };
+        report(name, true);
+      } catch (error) { report(name, false, error); }
+    }
+    reconcile();
+    const unsubscribe = slots.subscribe?.(name, reconcile);
+    disposers.push(() => {
+      unsubscribe?.();
+      restore?.();
+      report(name, false);
+    });
+  }
+  return () => { for (const dispose of disposers.reverse()) dispose(); };
 }
 
-function nativeFrameTarget(win) {
+function wrapTileMethod(service, key, createWrapper) {
+  const original = service?.[key];
+  if (typeof original !== 'function') throw new Error(`Missing method: ${key}`);
+  const own = Object.getOwnPropertyDescriptor(service, key);
+  const wrapped = createWrapper(original);
+  if (own) Object.defineProperty(service, key, { ...own, value: wrapped });
+  else Object.defineProperty(service, key, { value: wrapped, writable: true, configurable: true });
+  return () => {
+    if (Object.getOwnPropertyDescriptor(service, key)?.value !== wrapped) return;
+    if (own) Object.defineProperty(service, key, own);
+    else delete service[key];
+  };
+}
+
+const commandListDelay = 60;
+
+function installTileCommandsList(commands, counters, {
+  schedule = setTimeout, cancel = clearTimeout, isScoped = () => false,
+} = {}) {
+  const original = Object.getOwnPropertyDescriptor(commands, 'list');
+  if (!original?.configurable || typeof original.get !== 'function') {
+    throw new Error('remote.commands.list requires a configurable Gateway getter');
+  }
+  const sessions = new Map();
+  let disposed = false;
+
+  function newBatch(invoke, args) {
+    let resolve, reject;
+    const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+    return { promise, resolve, reject, invoke, args };
+  }
+  function reset(error) {
+    for (const entry of sessions.values()) {
+      if (entry.timer !== undefined) cancel(entry.timer);
+      entry.active?.reject(error);
+      entry.trailing?.reject(error);
+    }
+    sessions.clear();
+  }
+  function start(id, entry, batch) {
+    entry.active = batch;
+    function settle(value, failed) {
+      if (sessions.get(id) !== entry) return;
+      entry.active = undefined;
+      const complete = failed ? 'reject' : 'resolve';
+      batch[complete](value);
+      if (!entry.trailing || failed || value?.ok === false) {
+        if (entry.trailing) {
+          const error = failed ? value : Object.assign(
+            new Error(value.error?.message ?? 'commands.list failed'), { code: value.error?.code });
+          entry.trailing.reject(error);
+        }
+        sessions.delete(id);
+        return;
+      }
+      entry.timer = schedule(() => {
+        entry.timer = undefined;
+        const next = entry.trailing;
+        entry.trailing = undefined;
+        ++counters.trailingCommandsListRefreshes;
+        start(id, entry, next);
+      }, commandListDelay);
+    }
+    try { Promise.resolve(batch.invoke(...batch.args)).then(value => settle(value, false), error => settle(error, true)); }
+    catch (error) { settle(error, true); }
+  }
+  function getList() {
+    // Gateway captures the caller's Context from this receiver on every lookup.
+    const receiver = this;
+    const invoke = original.get.call(receiver);
+    return (...args) => {
+      const [id] = args;
+      // RC.5's direct call has one SessionId argument. Preserve the native
+      // path for context-scoped calls and unsupported argument shapes.
+      if (disposed || args.length !== 1 || typeof id !== 'string' || !id || isScoped(receiver)) return invoke(...args);
+      const entry = sessions.get(id);
+      if (entry) {
+        if (entry.trailing) ++counters.coalescedCommandsListCalls;
+        else entry.trailing = newBatch(invoke, args);
+        return entry.trailing.promise;
+      }
+      const batch = newBatch(invoke, args);
+      const next = {};
+      sessions.set(id, next);
+      start(id, next, batch);
+      return batch.promise;
+    };
+  }
+  Object.defineProperty(commands, 'list', { ...original, get: getList });
+  if (Object.getOwnPropertyDescriptor(commands, 'list')?.get !== getList) {
+    throw new Error('remote.commands.list replacement descriptor was not installed');
+  }
+  return {
+    reset,
+    dispose() {
+      disposed = true;
+      reset(new Error('dsh-tile-layout: commands.list compatibility disposed'));
+      if (Object.getOwnPropertyDescriptor(commands, 'list')?.get === getList) {
+        Object.defineProperty(commands, 'list', original);
+      }
+    },
+  };
+}
+
+function startsTileTrigger(draft, triggers) {
+  if (typeof draft !== 'string') return false;
+  const text = draft.trimStart();
+  for (const trigger of triggers) if (text.startsWith(trigger)) return true;
+  return false;
+}
+
+function readTileDraft(win, id) {
   try {
-    if (win.parent === win) return undefined;
-    const url = new URL(win.location.href);
-    const sessionId = url.searchParams.get(TILE_FRAME_PARAM);
-    const token = url.searchParams.get('dshTileToken');
-    const frame = win.frameElement;
-    if (!sessionId || !token || frame?.dataset.dshTileLayout !== sessionId
-      || frame.dataset.dshTileToken !== token) return undefined;
-    return { sessionId, token };
+    const draft = JSON.parse(win.localStorage?.getItem(`dsh.conversation.${id}`) ?? 'null')?.draft;
+    return typeof draft === 'string' ? [draft] : [draft?.text, draft?.command?.token];
+  } catch { return []; }
+}
+
+function installTileInputWarmGate(service, {
+  active, hasCard, sessions, readDraft, counters, recordError,
+}) {
+  const live = service.live;
+  if (!Array.isArray(live?.sources) || typeof sessions?.retainInfo !== 'function') {
+    throw new Error('Missing inputTriggers.live.sources or sessions.retainInfo');
+  }
+  const sources = new Map();
+  const controllers = new Map();
+  const deferred = new Map();
+  const warmed = new Set();
+  const triggers = new Set(['/', '$']);
+  const restores = [];
+  let disposed = false;
+  const onlyTileRetains = info => info?.referenceCount > 0 && info.retainedBy?.tileLayout === info.referenceCount;
+
+  function take(id) {
+    const batch = deferred.get(id);
+    if (!batch) return;
+    deferred.delete(id);
+    batch.unsubscribe?.();
+    return batch.calls;
+  }
+  function flush(id) {
+    const calls = take(id);
+    if (!calls) return;
+    for (const [source, call] of calls) {
+      if (!sources.has(source)) continue;
+      try {
+        ++counters.flushedWarms;
+        call();
+      } catch (error) { recordError('inputTriggerWarmGate.flush', error); }
+    }
+  }
+  function engage(id) {
+    if (disposed || !active() || !hasCard(id)) return;
+    warmed.add(id);
+    flush(id);
+  }
+  function removeSource(source) {
+    sources.get(source)?.();
+    sources.delete(source);
+    for (const [id, batch] of deferred) {
+      batch.calls.delete(source);
+      if (!batch.calls.size) take(id);
+    }
+  }
+  function patchSource(source) {
+    if (typeof source?.trigger === 'string' && source.trigger) triggers.add(source.trigger);
+    if (sources.has(source) || typeof source?.warm !== 'function') return;
+    try {
+      sources.set(source, wrapTileMethod(source, 'warm', original => function (binding, ...args) {
+        const id = binding?.sessionId;
+        if (disposed || !active() || !hasCard(id) || warmed.has(id)) return original.call(this, binding, ...args);
+        try {
+          const retention = sessions.retainInfo(id);
+          if (onlyTileRetains(retention.getSnapshot()) && !readDraft(id).some(draft => startsTileTrigger(draft, triggers))) {
+            let batch = deferred.get(id);
+            if (!batch) {
+              batch = { calls: new Map(), unsubscribe: retention.subscribe(() => {
+                const snapshot = retention.getSnapshot();
+                if (snapshot?.referenceCount === 0) take(id);
+                else if (!onlyTileRetains(snapshot)) flush(id);
+              }) };
+              deferred.set(id, batch);
+            }
+            if (!batch.calls.has(source)) ++counters.deferredWarms;
+            batch.calls.set(source, () => original.call(this, binding, ...args));
+            return;
+          }
+        } catch (error) { recordError('inputTriggerWarmGate.retention', error); }
+        engage(id);
+        return original.call(this, binding, ...args);
+      }));
+    } catch (error) { recordError(`inputTriggerWarmGate.source.${source.name ?? 'unknown'}`, error); }
+  }
+  function patchController(controller) {
+    const id = controller?.deps?.sessionId;
+    if (disposed || typeof id !== 'string' || controllers.has(controller)) return;
+    const group = [];
+    function restore() {
+      controllers.delete(controller);
+      for (const undo of group.reverse()) undo();
+    }
+    try {
+      for (const method of ['toggleSource', 'adjudicate', 'resolveClaim', 'track']) {
+        group.push(wrapTileMethod(controller, method, original => function (...args) {
+          if (method !== 'track' || (!warmed.has(id) && startsTileTrigger(args[0], triggers))) engage(id);
+          return original.apply(this, args);
+        }));
+      }
+      group.push(wrapTileMethod(controller, 'dispose', original => function (...args) {
+        restore();
+        return original.apply(this, args);
+      }));
+      controllers.set(controller, restore);
+    } catch (error) {
+      restore();
+      recordError('inputTriggerWarmGate.controller', error);
+    }
+  }
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    for (const id of deferred.keys()) take(id);
+    warmed.clear();
+    for (const restore of controllers.values()) restore();
+    for (const source of sources.keys()) removeSource(source);
+    for (const restore of restores.reverse()) restore();
+  }
+  try {
+    restores.push(wrapTileMethod(service, 'registerSource', original => function (source) {
+      const wasWrapped = sources.has(source);
+      patchSource(source);
+      let unregister;
+      try { unregister = original.call(this, source); }
+      catch (error) {
+        if (!wasWrapped) removeSource(source);
+        throw error;
+      }
+      return () => {
+        try { return unregister(); }
+        finally { removeSource(source); }
+      };
+    }));
+    restores.push(wrapTileMethod(service, 'sessionOf', original => function (...args) {
+      const controller = original.apply(this, args);
+      patchController(controller);
+      return controller;
+    }));
+    for (const source of live.sources) patchSource(source);
+    for (const controller of live.controllers?.values ?? []) patchController(controller);
+  } catch (error) {
+    dispose();
+    throw error;
+  }
+  return {
+    engage,
+    forget(id) {
+      if (hasCard(id)) return;
+      take(id);
+      warmed.delete(id);
+    },
+    dispose,
+  };
+}
+
+function tileResourceSessionId(value, options) {
+  const explicit = value?.sessionId ?? options?.sessionId ?? options?.resource?.sessionId ?? options?.params?.sessionId;
+  if (typeof explicit === 'string') return explicit;
+  const address = typeof value === 'string' ? value : value?.address;
+  if (typeof address !== 'string' || !address.startsWith('dsh-resource://')) return undefined;
+  try {
+    const url = new URL(address);
+    // For sidebar chat the resource identifies the child; the tab belongs to its parent.
+    if (url.hostname === 'subagentchat') return url.searchParams.get('parent') ?? undefined;
+    const [, kind, id] = url.pathname.split('/');
+    return url.searchParams.get('sessionId') ?? (kind === 'session' && id ? decodeURIComponent(id) : undefined);
   } catch { return undefined; }
 }
 
-// The native navigation store persists this one key. Isolate it *only* in this
-// iframe realm, so selecting a pane never overwrites the outer page's last
-// session. Theme, plugin settings, native drafts, and all other keys stay native.
-// Storage.prototype is realm-local; no parent prototype or saved value changes.
-function isolateTileNavigation(proto, storage, sessionId) {
-  const key = 'dsh.sessions.current';
-  let selected = JSON.stringify({ sessionId });
-  const restorers = [];
-  try {
-    for (const method of ['getItem', 'setItem', 'removeItem']) {
-      const descriptor = Object.getOwnPropertyDescriptor(proto, method);
-      if (typeof descriptor?.value !== 'function') throw new Error('Navigation storage cannot be isolated');
-      const original = descriptor.value;
-      function localNavigation(name, value) {
-        if (this !== storage || name !== key) return original.apply(this, arguments);
-        if (method === 'getItem') return selected;
-        selected = method === 'removeItem' ? null : String(value);
-      }
-      Object.defineProperty(proto, method, { ...descriptor, value: localNavigation });
-      restorers.push(() => {
-        if (proto[method] === localNavigation) Object.defineProperty(proto, method, descriptor);
-      });
-    }
-  } catch (error) {
-    for (const restore of restorers.reverse()) restore();
-    throw error;
-  }
-  return () => { for (const restore of restorers.reverse()) restore(); };
-}
+const compatSlotKeys = { 'conversation.header': 'slotHeaderBridge', 'rightbar.session': 'slotRightbarBridge' };
+const tileRouteEvents = new Set(['pointerdown', 'click', 'keydown', 'contextmenu']);
+const tileInputEvents = new Set([
+  'pointerdown', 'mousedown', 'touchstart', 'click',
+  'keydown', 'beforeinput', 'input', 'compositionstart', 'paste',
+]);
+const tileCaptureEvents = new Set([...tileRouteEvents, ...tileInputEvents, 'focusin']);
+const tileFocusKeys = new Set(['Tab', 'Enter', ' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
 
-function isNativeFrameMessage(event, frameWindow, origin, token, sessionId) {
-  return !!frameWindow && event.source === frameWindow && event.origin === origin
-    && event.data?.channel === TILE_FRAME_CHANNEL && event.data.token === token
-    && (sessionId === undefined || event.data.sessionId === sessionId);
-}
-
-const validNativeSessionId = id => typeof id === 'string' && id.trim().length > 0;
-
-function nativeFrameOpenCommand(event, parent, origin, launch) {
-  if (!isNativeFrameMessage(event, parent, origin, launch.token, launch.sessionId)) return undefined;
-  const { type, targetSessionId, parentSessionId } = event.data;
-  if (type !== 'open-session' || !validNativeSessionId(targetSessionId)
-    || (parentSessionId !== undefined && (!validNativeSessionId(parentSessionId) || parentSessionId === targetSessionId))) return undefined;
-  return { targetSessionId, parentSessionId };
-}
-
-function nativeSessionRoot(snapshot, id) {
-  if (typeof id !== 'string' || !snapshot?.byId || !Object.hasOwn(snapshot.byId, id)) return undefined;
-  const row = snapshot.byId[id];
-  return row && typeof row === 'object' ? row.origin !== 'subagent' : undefined;
-}
-
-function nativeTileColumns(template) {
-  if (typeof template !== 'string' || !/^\s*\d+(?:\.\d+)?px\s+/.test(template)) return undefined;
-  return template.replace(/^\s*\d+(?:\.\d+)?px\s+/, '0px ');
-}
-
-const NATIVE_TILE_CHROME_CSS = `
-    /* The outer page owns the shared wallpaper/filter. Disable only embedded
-       document canvases and their wallpaper pseudos; keep control surfaces. */
-    html:root[data-dsh-native-tile],
-    html[data-dsh-native-tile] body,
-    html[data-dsh-native-tile] [data-dsh-boot],
-    html[data-dsh-native-tile] [data-dsh-tile-frame],
-    html[data-dsh-native-tile] [data-dsh-tile-frame] > div:has([data-slot="main"]),
-    html[data-dsh-native-tile] [data-phase]:has(> [data-slot="conversation.header"]),
-    html[data-dsh-native-tile] [data-conversation-content] {
-      background: transparent !important;
-    }
-    html:root[data-dsh-native-tile]::before,
-    html:root[data-dsh-native-tile]::after,
-    html[data-dsh-native-tile] [data-dsh-boot]::before,
-    html[data-dsh-native-tile] [data-dsh-boot]::after {
-      content: none !important;
-      display: none !important;
-    }
-    html[data-dsh-native-tile] [data-dsh-tile-frame] {
-      grid-template-columns: var(--dsh-st-native-columns) !important;
-      --dsh-frame-leading-clearance: 0px !important;
-    }
-    /* Hide only the native breadcrumb title, not its adjacent mode/cost/task
-       actions, utilities, corner control, or the View tabs. */
-    html[data-dsh-native-tile] [data-slot="conversation.session.header"]
-      nav:has(+ div > [data-slot="conversation.session.header.actions"]) { display: none !important; }
-    html[data-dsh-native-tile] [data-dsh-tile-nav],
-    html[data-dsh-native-tile] [data-dsh-tile-frame] [data-shell-leading],
-    html[data-dsh-native-tile] [data-dsh-tile-frame] [data-sidebar-mask],
-    html[data-dsh-native-tile] [data-dsh-tile-frame] [data-side='sidebar'] { display: none !important; }
-`;
-
-function installNativeTileChrome(win) {
-  const doc = win.document;
-  const style = doc.createElement('style');
-  style.textContent = NATIVE_TILE_CHROME_CSS;
-  doc.documentElement.setAttribute('data-dsh-native-tile', '');
-  doc.head.append(style);
-  let frame, navigation, measure;
-  function columns() {
-    const next = nativeTileColumns(frame.style.gridTemplateColumns);
-    if (next && frame.style.getPropertyValue('--dsh-st-native-columns') !== next) {
-      frame.style.setProperty('--dsh-st-native-columns', next);
-    }
-  }
-  function discover() {
-    if (frame) return;
-    const candidate = doc.querySelector('[data-rightbar-col]')?.parentElement;
-    let left = candidate?.querySelector('[data-slot="sidebar"]');
-    if (!candidate || !left) return;
-    while (left.parentElement && left.parentElement !== candidate) left = left.parentElement;
-    if (left.parentElement !== candidate) return;
-    frame = candidate; navigation = left;
-    frame.setAttribute('data-dsh-tile-frame', '');
-    navigation.setAttribute('data-dsh-tile-nav', '');
-    columns();
-    search.disconnect();
-    measure = new win.MutationObserver(columns);
-    // Only the native frame's inline geometry matters, not streaming messages.
-    measure.observe(frame, { attributes: true, attributeFilter: ['style'] });
-  }
-  const search = new win.MutationObserver(discover);
-  search.observe(doc.documentElement, { childList: true, subtree: true });
-  discover();
-  return () => {
-    search.disconnect(); measure?.disconnect(); style.remove();
-    frame?.removeAttribute('data-dsh-tile-frame');
-    frame?.style.removeProperty('--dsh-st-native-columns');
-    navigation?.removeAttribute('data-dsh-tile-nav');
-    doc.documentElement.removeAttribute('data-dsh-native-tile');
+function createTileHostCompat(ctx, win, panel) {
+  const slots = ctx.slots;
+  const workspace = ctx.uiWorkspace;
+  const cards = new Map();
+  const pending = new Map();
+  const errors = {
+    inputTriggerWarmGate: 'Waiting for optional inputTriggers service',
+    commandsListCoalescer: 'Waiting for optional remote.commands service',
   };
-}
+  const counters = {
+    deferredWarms: 0, flushedWarms: 0, coalescedCommandsListCalls: 0, trailingCommandsListRefreshes: 0,
+  };
+  const submitBindings = new WeakMap();
+  const keyboardFocusEvents = new WeakSet();
+  const slotListeners = new Set();
+  let slotFlags = Object.freeze({ canRenderNativeHeader: false, canRenderNativeRightbar: false });
+  const state = {
+    slotHeaderBridge: false, slotRightbarBridge: false, layoutIsolation: false,
+    rightbarRouting: false, navigationRouting: false,
+    inputTriggerWarmGate: false, commandsListCoalescer: false,
+  };
+  const document = win.document;
+  const supportedRightbar = () => typeof sidebar?.adopted?.get === 'function'
+    && typeof sidebar.openResourceIn === 'function' && typeof sidebar.openTabIn === 'function';
+  let sidebar;
+  let inputGate;
+  let disposeCommands;
+  let menuOwner;
+  let eventOwner;
+  let eventTimer;
+  let keyboardFocusTimer;
+  let bypass = 0;
+  let disposed = false;
 
-function queueNativeOpen(read, open, schedule = queueMicrotask) {
-  let queued = false, stopped = false, opened = false;
-  function check() {
-    if (queued || stopped || opened || read().phase !== 'ready') return;
-    queued = true;
-    schedule(() => {
-      queued = false;
-      if (stopped || opened || read().phase !== 'ready') return;
-      opened = true;
-      open();
-    });
+  const active = () => !disposed && ctx.layout.panelInfo?.getSnapshot().activePanelId === panel;
+  const adoptedStore = id => sidebar?.adopted?.get(id)?.store;
+  function resolveRightbarStore(reference) {
+    if (!sidebar) return undefined;
+    try {
+      // Use the renderer's cache for this Session generation, shared by the
+      // expand button and the seat. Resolving it does not render either slot.
+      const host = slots.hostFace?.();
+      const entry = slots.entriesOfSlot('rightbar.session')[0];
+      const binding = host?.scope('session')?.bindingSource(reference).getSnapshot();
+      if (entry && binding?.key === reference.sessionId) return host.storeOf(entry, binding);
+    } catch (error) { recordError('rightbarStore', error); }
+    return adoptedStore(reference.sessionId);
   }
-  return { check, dispose: () => { stopped = true; } };
+  const report = (key, value, error) => {
+    const changed = state[key] !== value;
+    state[key] = value;
+    if (error) errors[key] = String(error);
+    else delete errors[key];
+    if (changed && (key === 'slotHeaderBridge' || key === 'layoutIsolation')) {
+      slotFlags = Object.freeze({ canRenderNativeHeader: state.slotHeaderBridge, canRenderNativeRightbar: state.layoutIsolation });
+      for (const listener of slotListeners) listener();
+    }
+  };
+  function updateRightbarAvailability() {
+    // RC.5's seat must accept the occurrence's presentation callbacks
+    // before it can run without writing to the global layout.
+    const slotReady = state.slotRightbarBridge;
+    const supported = supportedRightbar();
+    report('layoutIsolation', slotReady && supported,
+      slotReady && sidebar && !supported ? 'Missing per-session Rightbar controller' : undefined);
+  }
+  const recordError = (key, error) => { errors[key] = String(error); };
+  const findCard = id => {
+    const matches = [...cards.values()].filter(card => card.sessionId === id);
+    return matches.includes(eventOwner) ? eventOwner : matches.find(card => card.isVisible()) ?? matches[0];
+  };
+  const directOwner = target => {
+    const anchor = target?.closest?.('[data-tile-session]')?.dataset.tileSession;
+    return anchor ? cards.get(anchor) : undefined;
+  };
+  function portalOwner(target) {
+    if (target?.closest?.('[data-context-menu]') && menuOwner?.isVisible()) return menuOwner;
+    for (let node = target; node; node = node.parentElement) {
+      if (!node.id) continue;
+      for (const trigger of document.querySelectorAll('[data-tile-session] [aria-controls], [data-tile-session] [aria-owns]')) {
+        const ids = [trigger.getAttribute('aria-controls'), trigger.getAttribute('aria-owns')].join(' ').split(/\s+/);
+        if (ids.includes(node.id)) return directOwner(trigger);
+      }
+    }
+    return undefined;
+  }
+  function markEvent(card) {
+    eventOwner = card?.isVisible() ? card : undefined;
+    clearTimeout(eventTimer);
+    // Native capture and React's delegated bubble listener can have a
+    // microtask checkpoint between them. Hold ownership for the event task.
+    eventTimer = eventOwner && setTimeout(() => { eventOwner = undefined; }, 0);
+  }
+  function engageCard(anchor) {
+    const card = cards.get(anchor);
+    if (card) inputGate?.engage(card.sessionId);
+  }
+  function capture(event) {
+    const { type, target } = event;
+    const panelActive = active();
+    if (type === 'keydown') {
+      clearTimeout(keyboardFocusTimer);
+      keyboardFocusTimer = panelActive && tileFocusKeys.has(event.key)
+        ? setTimeout(() => { keyboardFocusTimer = undefined; }, 0)
+        : undefined;
+    }
+    // RC.5 can focus its draft editor on mount. Only the first focus after a
+    // navigation key, before the next timer, carries keyboard intent.
+    if (type === 'focusin' && keyboardFocusTimer !== undefined) {
+      clearTimeout(keyboardFocusTimer);
+      keyboardFocusTimer = undefined;
+      keyboardFocusEvents.add(event);
+    }
+    const route = tileRouteEvents.has(type);
+    const warm = tileInputEvents.has(type) || keyboardFocusEvents.has(event);
+    if (!route && !warm) return;
+    const owner = panelActive ? directOwner(target) ?? portalOwner(target) : undefined;
+    if (owner && warm) engageCard(owner.anchor);
+    if (!route) return;
+    if (type === 'contextmenu' || target?.closest?.('[data-context-menu-trigger]')) menuOwner = owner;
+    else if (type === 'pointerdown' && !target?.closest?.('[data-context-menu]')) menuOwner = undefined;
+    markEvent(owner);
+  }
+  function dispatchRightbar(card, run) {
+    const id = card.sessionId;
+    card.openRightbar();
+    const store = adoptedStore(id);
+    if (store && card.liveReference()) {
+      store.actions.setExpanded(id, true);
+      return run(id);
+    }
+    const requests = pending.get(card) ?? [];
+    requests.push(run);
+    pending.set(card, requests);
+  }
+  function flushRightbar(card) {
+    const store = adoptedStore(card.sessionId);
+    if (!active() || cards.get(card.anchor) !== card || !store) return false;
+    const requests = pending.get(card);
+    if (!requests) return true;
+    pending.delete(card);
+    try {
+      store.actions.setExpanded(card.sessionId, true);
+      for (const run of requests) {
+        try { run(card.sessionId); }
+        catch (error) { recordError('rightbarDispatch', error); }
+      }
+    } catch (error) { recordError('rightbarDispatch', error); }
+    return true;
+  }
+  function bypassMain(fn) {
+    bypass++;
+    try { return fn(); }
+    finally { bypass--; }
+  }
+
+  function installGroup(restores, key, setup) {
+    const group = [];
+    try {
+      setup((service, method, factory) => group.push(wrapTileMethod(service, method, factory)));
+      restores.push(...group);
+      report(key, true);
+    } catch (error) {
+      for (const restore of group.reverse()) restore();
+      report(key, false, error);
+    }
+  }
+
+  function bindInputTriggers(service) {
+    let gate;
+    try {
+      gate = installTileInputWarmGate(service, {
+        active, sessions: ctx.sessions, counters, recordError,
+        hasCard: id => typeof id === 'string' && [...cards.values()].some(card => card.sessionId === id),
+        readDraft: id => readTileDraft(win, id),
+      });
+      inputGate = gate;
+      report('inputTriggerWarmGate', true);
+    } catch (error) { report('inputTriggerWarmGate', false, error); }
+    return () => {
+      if (!gate || inputGate !== gate) return;
+      inputGate = undefined;
+      gate.dispose();
+      report('inputTriggerWarmGate', false, 'Waiting for optional inputTriggers service');
+    };
+  }
+
+  function bindCommands(scope) {
+    let list, off;
+    try {
+      list = installTileCommandsList(scope.remote.commands, counters, {
+        isScoped: receiver => ctx.sessions?.scopeOf?.(receiver.ctx) !== undefined,
+      });
+      off = scope.on('connection/reset', () => {
+        list.reset(new Error('dsh-tile-layout: commands.list connection reset'));
+      }, { prepend: true });
+      report('commandsListCoalescer', true);
+    } catch (error) {
+      list?.dispose();
+      report('commandsListCoalescer', false, error);
+      return () => {};
+    }
+    const dispose = () => {
+      if (disposeCommands !== dispose) return;
+      disposeCommands = undefined;
+      off?.();
+      list.dispose();
+      report('commandsListCoalescer', false, 'Waiting for optional remote.commands service');
+    };
+    disposeCommands = dispose;
+    return dispose;
+  }
+
+  function bindCardSubmit(card, inputActions) {
+    if (!inputActions) return;
+    const existing = submitBindings.get(inputActions);
+    let binding = existing;
+    if (!binding) {
+      try {
+        const restore = wrapTileMethod(inputActions, 'submit', original => function (...args) {
+          inputGate?.engage(card.sessionId);
+          return original.apply(this, args);
+        });
+        binding = { count: 0, restore };
+        submitBindings.set(inputActions, binding);
+      } catch (error) {
+        recordError('inputTriggerWarmGate.submit', error);
+        return;
+      }
+    }
+    ++binding.count;
+    return () => {
+      if (--binding.count) return;
+      submitBindings.delete(inputActions);
+      binding.restore();
+    };
+  }
+
+  function bindRightbar(service) {
+    const restores = [];
+    sidebar = service;
+    installGroup(restores, 'rightbarRouting', wrap => {
+      if (!supportedRightbar()) throw new Error('Missing per-session Rightbar controller');
+      for (const method of ['openResource', 'openTab']) {
+        const scopedMethod = service[`${method}In`];
+        wrap(service, method, original => function (...args) {
+          const card = active() && compat.canRenderNativeRightbar
+            ? findCard(tileResourceSessionId(...args)) ?? eventOwner : undefined;
+          if (card && cards.get(card.anchor) === card) return dispatchRightbar(card, id => scopedMethod.call(this, id, ...args));
+          return original.apply(this, args);
+        });
+      }
+      wrap(service, 'openTabIn', original => function (id, kind, options) {
+        // The opener reads tabsIn and binds the terminal before this call stack
+        // ends. Adopt the store synchronously, even when the seat is still lazy.
+        const card = active() && compat.canRenderNativeRightbar && kind === 'terminal' && options?.params?.terminalId
+          ? findCard(id) : undefined;
+        const reference = card?.liveReference();
+        if (reference && (adoptedStore(id) || resolveRightbarStore(reference))) card.openRightbar();
+        return original.call(this, id, kind, options);
+      });
+    });
+    updateRightbarAvailability();
+    return () => {
+      sidebar = undefined;
+      pending.clear();
+      for (const restore of restores.reverse()) restore();
+      report('rightbarRouting', false);
+      updateRightbarAvailability();
+    };
+  }
+
+  function install() {
+    const restores = [];
+    installGroup(restores, 'navigationRouting', wrap => {
+      wrap(workspace, 'openSession', original => function (target) {
+        if (active() && !bypass && eventOwner && cards.get(eventOwner.anchor) === eventOwner) {
+          return eventOwner.navigate(target);
+        }
+        return original.call(this, target);
+      });
+    });
+    // The Conversation factory captures openWorkspace. Keep its draft-move
+    // callback and resolve the next blank without invoking replaceMain.
+    installGroup(restores, 'workspaceRouting', wrap => {
+      if (typeof workspace?.connectWorkspace !== 'function') throw new Error('Missing connectWorkspace');
+      wrap(workspace, 'openWorkspace', original => function (id, beforeOpen, options) {
+        const card = eventOwner;
+        if (!active() || bypass || !card || cards.get(card.anchor) !== card) return original.call(this, id, beforeOpen, options);
+        return card.openWorkspace(id, beforeOpen, options);
+      });
+    });
+    for (const type of tileCaptureEvents) document.addEventListener(type, capture, true);
+    const describe = () => Object.freeze({
+      ...state, counters: Object.freeze({ ...counters }), errors: Object.freeze({ ...errors }),
+    });
+    const diagnostics = Object.getOwnPropertyDescriptor(win, '__dshTileCompat__');
+    try {
+      Object.defineProperty(win, '__dshTileCompat__', { configurable: true, get: () => describe });
+      const installed = Object.getOwnPropertyDescriptor(win, '__dshTileCompat__');
+      restores.push(() => {
+        if (Object.getOwnPropertyDescriptor(win, '__dshTileCompat__')?.get !== installed.get) return;
+        if (diagnostics) Object.defineProperty(win, '__dshTileCompat__', diagnostics);
+        else delete win.__dshTileCompat__;
+      });
+    } catch (error) { recordError('diagnostics', error); }
+    return () => {
+      disposed = true;
+      for (const type of tileCaptureEvents) document.removeEventListener(type, capture, true);
+      clearTimeout(eventTimer);
+      clearTimeout(keyboardFocusTimer);
+      eventOwner = undefined;
+      menuOwner = undefined;
+      inputGate?.dispose();
+      inputGate = undefined;
+      disposeCommands?.();
+      cards.clear();
+      pending.clear();
+      for (const restore of restores.reverse()) restore();
+      for (const key of Object.keys(state)) state[key] = false;
+    };
+  }
+
+  const compat = {
+    install,
+    bindRightbar,
+    bindInputTriggers,
+    bindCommands,
+    bindCardSubmit,
+    engageCard,
+    bridge(slotName, component) {
+      if (!slots?.entriesOfSlot) {
+        for (const key of Object.values(compatSlotKeys)) report(key, false, 'Missing entriesOfSlot');
+        return () => {};
+      }
+      return bridgeTileSlots(slots, slotName, component, (name, value, error) => {
+        if (name === 'rightbar.session') {
+          report(compatSlotKeys[name], value, sidebar ? error : undefined);
+          updateRightbarAvailability();
+        } else report(compatSlotKeys[name], value, error);
+      });
+    },
+    subscribeSlots(listener) {
+      slotListeners.add(listener);
+      return () => slotListeners.delete(listener);
+    },
+    getSlotFlags: () => slotFlags,
+    get canRenderNativeHeader() { return state.slotHeaderBridge; },
+    get canRenderNativeRightbar() { return state.layoutIsolation; },
+    registerCard(card) {
+      cards.set(card.anchor, card);
+      return () => {
+        if (cards.get(card.anchor) === card) cards.delete(card.anchor);
+        inputGate?.forget(card.sessionId);
+        pending.delete(card);
+        if (menuOwner === card) menuOwner = undefined;
+      };
+    },
+    displayedSessionOf(anchor) { return cards.get(anchor)?.sessionId; },
+    hasOtherCardSession(anchor, id) {
+      return [...cards.values()].some(card => card.anchor !== anchor && (card.sessionId === id || card.rootSessionId === id));
+    },
+    captureCard(anchor, event) {
+      // React portals retain their logical ancestor even beyond the card DOM.
+      const card = cards.get(anchor);
+      if (active() && card) {
+        if (tileInputEvents.has(event.type) || keyboardFocusEvents.has(event.nativeEvent)) engageCard(anchor);
+        if (!tileRouteEvents.has(event.type)) return;
+        if (event.type === 'contextmenu' || event.target?.closest?.('[data-context-menu-trigger]')) menuOwner = card;
+        markEvent(card);
+      }
+    },
+    runWithMainNavigationBypass: bypassMain,
+    adoptedStore,
+    resolveRightbarStore,
+    subscribeRightbarSlot: listener => slots.subscribe?.('rightbar.session', listener),
+    flushRightbar,
+    revealRightbar(card) {
+      if (state.layoutIsolation) dispatchRightbar(card, () => {});
+    },
+    rightbarOwner(card, syncPresentation) {
+      let autoFullscreen = false;
+      let canSplitPane = () => true;
+      const id = card.sessionId;
+      const actions = () => adoptedStore(id)?.actions;
+      return {
+        syncPresentation,
+        reportAutoFullscreen: value => { autoFullscreen = value; },
+        measureRoom: rule => { canSplitPane = rule; },
+        openTab: (kind, options) => sidebar?.openTabIn?.(id, kind, options),
+        splitPane: paneId => { if (canSplitPane(paneId)) actions()?.splitPane(id, paneId); },
+        toggleFullscreen: () => {
+          const store = adoptedStore(id);
+          const layout = store?.getSnapshot().bySession[id]?.layout;
+          if (!layout?.expanded) return;
+          if (autoFullscreen) store.actions.setExpanded(id, false);
+          store.actions.setMode(id, layout.mode === 'fullscreen' || autoFullscreen ? 'push' : 'fullscreen');
+        },
+      };
+    },
+  };
+  return compat;
 }
 
-function queueNativeSessionSwitch({ isReady, currentId, prepare, open, sync, onError }, schedule = queueMicrotask) {
-  let desired, started, queued = false, disposed = false;
-  function check() {
-    if (disposed || !isReady() || queued || !desired || desired === started) return;
-    queued = true;
-    schedule(() => {
-      queued = false;
-      if (disposed || !isReady() || !desired || desired === started) return;
-      const request = started = desired;
-      const { targetSessionId } = request;
-      const fail = error => {
-        if (disposed || desired !== request) return;
-        desired = undefined;
-        onError(error);
-      };
-      const apply = () => {
-        if (disposed || desired !== request) return;
-        if (!isReady()) { started = undefined; return; }
-        if (currentId() === targetSessionId) sync(targetSessionId);
-        else open(targetSessionId);
-        if (desired === request) desired = undefined;
-      };
-      try {
-        const preparing = currentId() !== targetSessionId && prepare(request);
-        if (preparing) void Promise.resolve(preparing).then(apply).catch(fail);
-        else apply();
-      } catch (error) { fail(error); }
+
+const TILE_SESSION_SLOT = 'tileLayout.session';
+const TILE_PANE_SLOT = 'tileLayout.pane';
+const TILE_PRELOAD_MARGIN = '80px';
+const TILE_IDLE_DELAY_MS = 12_000;
+
+function tileConversationPhase(sessionId, session, conversation, summaryBlank) {
+  const active = session && conversation && (conversation.activeTargets.size > 0
+    || (!session.blank && !session.awaitingFirstTurn) || session.running);
+  const blank = !active && !(session && conversation && session.promptAttempted);
+  const settling = sessionId !== undefined && blank && session?.openState === 'loading' && summaryBlank !== true;
+  const hero = sessionId === undefined || (blank && (session?.openState === 'open' || summaryBlank === true));
+  return { phase: settling ? 'settling' : hero ? 'hero' : 'active', hero };
+}
+
+function tileMustStayMounted({ running, pendingInteraction, submitting, rightbarOpen, terminalActive, editing, focused }) {
+  return Boolean(running || pendingInteraction || submitting || rightbarOpen || terminalActive || editing || focused);
+}
+
+function createTileActivationQueue(win) {
+  const pending = new Map();
+  const request = win.requestAnimationFrame?.bind(win) ?? (run => setTimeout(run, 16));
+  const cancel = win.cancelAnimationFrame?.bind(win) ?? clearTimeout;
+  let frame;
+  function scheduleFrame() {
+    if (frame !== undefined || !pending.size) return;
+    frame = request(() => {
+      frame = undefined;
+      let next;
+      for (const [run, priority] of pending) {
+        if (!next || (priority.visible && !next.priority.visible)
+          || (priority.visible === next.priority.visible && priority.position < next.priority.position)) {
+          next = { run, priority };
+        }
+      }
+      pending.delete(next.run);
+      try { next.run(); }
+      finally { scheduleFrame(); }
     });
   }
   return {
-    request(request) { desired = request; check(); },
-    check,
-    dispose() { disposed = true; desired = undefined; },
+    schedule(run, priority) { pending.set(run, priority); scheduleFrame(); },
+    cancel(run) {
+      pending.delete(run);
+      if (pending.size || frame === undefined) return;
+      cancel(frame);
+      frame = undefined;
+    },
   };
 }
 
-function installNativeTilePage(ctx, React, win, target) {
-  let ready = false, currentSessionId = target.sessionId, currentIsRootSession, failed = false;
-  const current = ctx.get('uiSession')?.adapter.current;
-  if (!current) throw new Error('Native session scope is unavailable');
-  function rootStatus(snapshot, id) {
-    return ctx.sessions.subagentAddress?.(id) ? false : nativeSessionRoot(snapshot, id);
+function createTilePresence(onChange, {
+  delay = TILE_IDLE_DELAY_MS, schedule = setTimeout, cancel = clearTimeout, activation,
+} = {}) {
+  let awake = false;
+  let wasNear = false;
+  let queued = false;
+  let timer;
+  let disposed = false;
+  function stopTimer() {
+    if (timer !== undefined) cancel(timer);
+    timer = undefined;
   }
-  const switching = queueNativeSessionSwitch({
-    isReady: () => ready,
-    currentId: () => current.getSnapshot().key,
-    prepare: ({ targetSessionId, parentSessionId }) => {
-      // The outer page may have loaded a catalog this iframe has never read.
-      if (!parentSessionId) return;
-      const address = ctx.sessions.subagentAddress?.(targetSessionId);
-      if (!address || address.mode === 'unknown') return ctx.sessions.refreshProjections(parentSessionId);
+  function setAwake(next) {
+    if (awake === next || disposed) return;
+    awake = next;
+    onChange(next);
+  }
+  function wake() {
+    queued = false;
+    setAwake(true);
+  }
+  function cancelWake() {
+    if (queued) activation.cancel(wake);
+    queued = false;
+  }
+  return {
+    update({ near, visible, held, requested, immediate, position = 0 }) {
+      if (disposed) return;
+      if (!awake) {
+        if (requested || (immediate && visible) || (!activation && (visible || (near && !wasNear)))) {
+          cancelWake();
+          wake();
+        } else if (visible || (near && (!wasNear || queued))) {
+          queued = true;
+          activation.schedule(wake, { visible: Boolean(visible), position });
+        } else cancelWake();
+      }
+      wasNear = near;
+      if (!awake || visible || held || requested) { stopTimer(); return; }
+      if (timer !== undefined) return;
+      timer = schedule(() => {
+        timer = undefined;
+        setAwake(false);
+      }, delay);
     },
-    open: id => ctx.uiWorkspace.openSession(id),
-    sync: id => send('navigate', { nextSessionId: id }),
-    onError: error => {
-      console.warn('[dsh-tile-layout] Could not switch native session', error);
-      send('open-error');
-    },
-  });
-  const send = (type, extra = {}) => {
-    if (type === 'ready') { ready = true; failed = false; }
-    if (type === 'error') { failed = true; ready = false; }
-    if (type === 'navigate') {
-      currentSessionId = extra.nextSessionId;
-      currentIsRootSession = rootStatus(ctx.sessions.list.getSnapshot(), currentSessionId);
-    } else if (type === 'ready') {
-      const hint = rootStatus(ctx.sessions.list.getSnapshot(), currentSessionId);
-      if (hint !== undefined) currentIsRootSession = hint;
-    }
-    if (typeof extra.isRootSession === 'boolean') currentIsRootSession = extra.isRootSession;
-    win.parent.postMessage({
-      channel: TILE_FRAME_CHANNEL, token: target.token, type, sessionId: target.sessionId,
-      currentSessionId, ...extra, isRootSession: currentIsRootSession,
-    }, win.location.origin);
-    if (type === 'ready') switching.check();
+    activate() { cancelWake(); wake(); },
+    dispose() { disposed = true; stopTimer(); cancelWake(); },
   };
-  ctx.effect(() => installNativeTileChrome(win), 'tile layout: embedded shell chrome');
-  ctx.effect(() => {
-    function message(event) {
-      const request = nativeFrameOpenCommand(event, win.parent, win.location.origin, target);
-      if (request) { switching.request(request); return; }
-      if (!isNativeFrameMessage(event, win.parent, win.location.origin, target.token)
-        || event.data.type !== 'probe') return;
-      if (ready) send('ready');
-      else if (failed) send('error');
-    }
-    win.addEventListener('message', message);
-    return () => {
-      switching.dispose();
-      win.removeEventListener('message', message);
-    };
-  }, 'tile layout: native navigation bridge');
-  ctx.effect(() => isolateTileNavigation(win.Storage.prototype, win.localStorage, target.sessionId),
-    'tile layout: isolate embedded navigation');
-  ctx.effect(() => {
-    const boot = queueNativeOpen(() => ctx.sessions.list.getSnapshot(), () => {
-      if (!ctx.sessions.list.getSnapshot().byId[target.sessionId]) { send('error'); return; }
-      try { ctx.uiWorkspace.openSession(target.sessionId); }
-      catch (error) {
-        console.warn('[dsh-tile-layout] Could not open native session', error);
-        send('error');
-      }
-    });
-    // Native restoration itself publishes retain counts before assigning its
-    // mainReference. Never re-enter it from a synchronous list notification.
-    const offList = ctx.sessions.list.subscribe(boot.check);
-    boot.check();
-    return () => { boot.dispose(); offList(); send('reload'); };
-  }, 'tile layout: native main session');
-  // A committed native shell is the readiness boundary, not iframe load or
-  // the return from openSession. Do not expose a restored, unrelated session.
-  let bound = false, last = target.sessionId, lastRoot;
-  function NativeStatus({ useStore }) {
-    const layout = useStore?.(state => state.layoutInfo);
-    const binding = React.useSyncExternalStore(current.subscribe, current.getSnapshot);
-    const sessionList = React.useSyncExternalStore(ctx.sessions.list.subscribe, ctx.sessions.list.getSnapshot);
-    const isRootSession = rootStatus(sessionList, binding.key);
-    React.useLayoutEffect(() => {
-      // Keep the native left drawer genuinely closed, including after its
-      // keyboard shortcut, so it cannot make the conversation inert offscreen.
-      if (layout && (layout.viewportWidth < 1024 ? layout.narrowExpanded : layout.sidebar !== 0)) {
-        ctx.layout.toggleSidebar();
-      }
-    }, [layout?.sidebar, layout?.narrowExpanded, layout?.viewportWidth]);
-    React.useLayoutEffect(() => {
-      const id = binding.key;
-      if (!bound) {
-        if (id !== target.sessionId) return;
-        bound = true; last = id; lastRoot = isRootSession;
-        send('ready', { isRootSession });
-      } else if (typeof id === 'string' && (id !== last || isRootSession !== lastRoot)) {
-        last = id; lastRoot = isRootSession;
-        send('navigate', { nextSessionId: id, isRootSession });
-      }
-    }, [binding.key, isRootSession]);
-    return null;
-  }
-  ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-    name: 'shell.overlay', id: 'dsh-tile-layout-native-status',
-    ...(ctx.slots.entriesOfSlot('root')[0]?.store && { store: ctx.slots.entriesOfSlot('root')[0].store }),
-  }, NativeStatus));
-  ctx.effect(() => {
-    // Forward only intentional horizontal swipes in non-interactive chat
-    // space. Native inputs, menus, sidebars and horizontally scrolling code
-    // keep their gestures. The outer page decides whether it is in mobile mode.
-    let start;
-    function begin(event) {
-      start = undefined;
-      if (event.touches.length !== 1) return;
-      const target = event.target;
-      if (!(target instanceof win.Element) || !target.closest('[data-conversation-session]')
-        || target.closest('a,button,input,textarea,select,[contenteditable],[role=button],[role=menu],pre,table,[data-rightbar-col]')) return;
-      for (let node = target; node; node = node.parentElement) {
-        if (node.scrollWidth > node.clientWidth + 3 && /auto|scroll/.test(win.getComputedStyle(node).overflowX)) return;
-      }
-      const point = event.touches[0];
-      start = { id: point.identifier, x: point.clientX, y: point.clientY };
-    }
-    function end(event) {
-      const previous = start; start = undefined;
-      if (!previous || event.touches.length) return;
-      const point = Array.from(event.changedTouches).find(value => value.identifier === previous.id);
-      const direction = point && swipeDirection(point.clientX - previous.x, point.clientY - previous.y);
-      if (direction) send('swipe', { direction });
-    }
-    const cancel = () => { start = undefined; };
-    win.document.addEventListener('touchstart', begin, { passive: true });
-    win.document.addEventListener('touchend', end, { passive: true });
-    win.document.addEventListener('touchcancel', cancel);
-    return () => {
-      win.document.removeEventListener('touchstart', begin);
-      win.document.removeEventListener('touchend', end);
-      win.document.removeEventListener('touchcancel', cancel);
-    };
-  }, 'tile layout: native touch bridge');
 }
 
-function nativeFrameToken(random = globalThis.crypto) {
-  if (typeof random?.randomUUID === 'function') return random.randomUUID();
-  if (typeof random?.getRandomValues === 'function') {
-    return Array.from(random.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
-  }
-  // Correlation only, never authentication: exact source and origin are also
-  // required. Keep LAN HTTP compatible when randomUUID is unavailable.
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+function syncElementInert(node, inert) {
+  // Older React hosts drop a boolean inert prop.
+  node.inert = inert;
+  if (inert) node.setAttribute('inert', '');
+  else node.removeAttribute('inert');
 }
 
-// Capture only when the component activates or an explicit load attempt changes.
-// A durable binding update must never navigate the document that reported it.
-function nativeFrameLaunch(previous, attempt, sessionId, makeToken = nativeFrameToken) {
-  if (previous?.attempt === attempt) return previous;
-  return Object.freeze({ attempt, sessionId, token: makeToken() });
+function tileCardInert({ hidden, modal, inView, editing, dragging }) {
+  return hidden || modal || (!inView && !editing && !dragging);
 }
 
-function nativeReadyNeedsRetry(loadSessionId, desiredSessionId, actualSessionId) {
-  return typeof desiredSessionId === 'string' && desiredSessionId !== loadSessionId
-    && actualSessionId === loadSessionId;
-}
+function createTileObserverPool({ IntersectionObserver, ResizeObserver }) {
+  const roots = new Map();
+  const makeObserver = (Observer, options, handlers, notify) => Observer && new Observer(entries => {
+    for (const entry of entries) {
+      const callback = handlers.get(entry.target);
+      if (callback) notify(callback, entry);
+    }
+  }, options);
 
-function createNativeFrame(React, Button) {
-  const { createElement: h, useEffect, useLayoutEffect, useRef, useState } = React;
-  return function NativeFrame({ id, sessionId = id, title, t, commands, onSwipe, onNavigate }) {
-    const ref = useRef(null);
-    const launch = useRef(null);
-    const readyLaunch = useRef(null);
-    const requested = useRef(null);
-    const [switchFailed, setSwitchFailed] = useState(false);
-    const desiredSession = useRef(sessionId);
-    desiredSession.current = sessionId;
-    const callbacks = useRef({ onSwipe, onNavigate });
-    callbacks.current = { onSwipe, onNavigate };
-    const [attempt, retry] = useState(0);
-    const [status, setStatus] = useState('loading');
-    const [activated, activate] = useState(false);
-    if (activated) launch.current = nativeFrameLaunch(launch.current, attempt, sessionId);
-    const container = useRef(null);
-    function requestReady() {
-      if (launch.current) ref.current?.contentWindow?.postMessage({ channel: TILE_FRAME_CHANNEL, token: launch.current.token, type: 'probe' }, window.location.origin);
-    }
-    function frameLoaded() {
-      readyLaunch.current = null;
-      requestReady();
-    }
-    function sendOpen() {
-      const load = launch.current;
-      const frame = ref.current?.contentWindow;
-      if (!requested.current || !frame || !load || readyLaunch.current !== load) return;
-      frame.postMessage({
-        channel: TILE_FRAME_CHANNEL, token: load.token, sessionId: load.sessionId, type: 'open-session',
-        ...requested.current,
-      }, window.location.origin);
-      requested.current = null;
-    }
-    useLayoutEffect(() => {
-      if (!commands) return;
-      commands.set(id, (targetSessionId, parentSessionId) => {
-        requested.current = { targetSessionId, parentSessionId };
-        setSwitchFailed(false);
-        sendOpen();
-      });
-      return () => commands.delete(id);
-    }, [commands, id]);
-    useEffect(() => {
-      const bounds = container.current?.getBoundingClientRect();
-      if ((bounds && bounds.width > 0 && bounds.height > 0 && bounds.right > 0 && bounds.left < window.innerWidth
-        && bounds.bottom > 0 && bounds.top < window.innerHeight) || typeof IntersectionObserver !== 'function') {
-        activate(true); return;
+  return {
+    observe(node, root, { setNear, setInScrollport, updateWidth }) {
+      let group = roots.get(root);
+      if (!group) {
+        const handlers = new Map();
+        const near = makeObserver(IntersectionObserver, { root, rootMargin: TILE_PRELOAD_MARGIN }, handlers,
+          (card, entry) => card.setNear(entry.isIntersecting));
+        const scrollport = makeObserver(IntersectionObserver, { root, rootMargin: '0px', threshold: [0, 0.001] }, handlers,
+          (card, entry) => card.setInScrollport(entry.isIntersecting && entry.intersectionRatio > 0));
+        const resize = makeObserver(ResizeObserver, undefined, handlers, card => card.updateWidth());
+        group = { handlers, observers: [near, scrollport, resize].filter(Boolean) };
+        roots.set(root, group);
       }
-      const observer = new IntersectionObserver(entries => {
-        if (entries.some(entry => entry.isIntersecting)) { activate(true); observer.disconnect(); }
-      }, { rootMargin: '400px' });
-      if (container.current) observer.observe(container.current);
-      return () => observer.disconnect();
-    }, []);
-    useEffect(() => {
-      if (!activated) return;
-      const load = launch.current;
-      setStatus('loading');
-      setSwitchFailed(false);
-      // Ready is a repeatable handshake. A cached frame may announce itself
-      // before this listener commits; probe on load and briefly until confirmed.
-      const heartbeat = window.setInterval(requestReady, 1000);
-      const timeout = window.setTimeout(() => {
-        window.clearInterval(heartbeat);
-        setStatus(value => value === 'loading' ? 'timeout' : value);
-      }, 30000);
-      function message(event) {
-        if (launch.current !== load
-          || !isNativeFrameMessage(event, ref.current?.contentWindow, window.location.origin, load.token, load.sessionId)) return;
-        const data = event.data;
-        if (data.type === 'ready') {
-          const actual = typeof data.currentSessionId === 'string' && data.currentSessionId ? data.currentSessionId : load.sessionId;
-          window.clearTimeout(timeout); window.clearInterval(heartbeat);
-          // A document-only reload still uses its frozen URL. If that URL is
-          // now obsolete, reopen the saved root instead of persisting the old
-          // blank over it. A live document reporting its new root stays loaded.
-          if (nativeReadyNeedsRetry(load.sessionId, desiredSession.current, actual)) {
-            setStatus('loading'); retry(value => value + 1); return;
-          }
-          readyLaunch.current = load;
-          setStatus('ready');
-          callbacks.current.onNavigate?.(actual, typeof data.isRootSession === 'boolean' ? data.isRootSession : undefined);
-          sendOpen();
-        }
-        else if (data.type === 'open-error') setSwitchFailed(true);
-        else if (data.type === 'error') { window.clearTimeout(timeout); window.clearInterval(heartbeat); setStatus('error'); }
-        else if (data.type === 'reload') retry(value => value + 1);
-        else if (data.type === 'swipe' && (data.direction === -1 || data.direction === 1)) callbacks.current.onSwipe?.(data.direction);
-        else if (data.type === 'navigate' && validNativeSessionId(data.nextSessionId)) {
-          setSwitchFailed(false);
-          callbacks.current.onNavigate?.(data.nextSessionId, typeof data.isRootSession === 'boolean' ? data.isRootSession : undefined);
-        }
-      }
-      window.addEventListener('message', message);
-      requestReady();
+      const callbacks = { setNear, setInScrollport, updateWidth };
+      group.handlers.set(node, callbacks);
+      for (const observer of group.observers) observer.observe(node);
+      if (!IntersectionObserver) { setNear(true); setInScrollport(true); }
+      updateWidth();
       return () => {
-        if (readyLaunch.current === load) readyLaunch.current = null;
-        window.clearTimeout(timeout); window.clearInterval(heartbeat);
-        window.removeEventListener('message', message);
+        if (group.handlers.get(node) !== callbacks) return;
+        group.handlers.delete(node);
+        for (const observer of group.observers) observer.unobserve(node);
+        if (group.handlers.size) return;
+        for (const observer of group.observers) observer.disconnect();
+        roots.delete(root);
       };
-    }, [id, attempt, activated]);
-    return h('div', { ref: container, className: 'dsh-st-native-frame', 'aria-busy': status === 'loading' || undefined },
-      activated && h('iframe', {
-        key: `${id}:${attempt}`, ref, title, name: `dsh-tile-layout:${id}`, onLoad: frameLoaded,
-        src: nativeFrameUrl(window.location.href, launch.current.sessionId, launch.current.token),
-        'data-dsh-tile-layout': launch.current.sessionId, 'data-dsh-tile-token': launch.current.token,
-        allow: 'clipboard-read; clipboard-write; fullscreen; display-capture',
-        className: status === 'ready' ? 'dsh-st-frame-ready' : undefined,
-      }),
-      switchFailed && status === 'ready' && h('div', { className: 'dsh-st-switch-error', role: 'status' },
-        t('loadError'), h(Button, { label: t('done'), onClick: () => setSwitchFailed(false) }, t('done'))),
-      status !== 'ready' && h('div', { className: 'dsh-st-frame-state', role: 'status' },
-        h('span', null, t(status === 'loading' ? 'loading' : 'nativeLoadError')),
-        status !== 'loading' && h(Button, { onClick: () => retry(value => value + 1) }, t('retry'))));
+    },
   };
+}
+
+function retainTileSession(sessions, target, onReference, onError, preparedReference) {
+  let reference;
+  let active = true;
+  try {
+    reference = preparedReference ?? sessions.retain(target, { source: 'tileLayout' });
+    onReference(reference);
+    void reference.ready.catch(error => { if (active) onError(error); });
+  } catch (error) { onError(error); }
+  return () => { active = false; reference?.release(); };
+}
+
+function observeTileRightbar(compat, reference, onExpanded) {
+  let unwatch;
+  function watch() {
+    unwatch?.();
+    const store = compat.resolveRightbarStore(reference);
+    let expanded = false;
+    function check() {
+      const next = store?.getSnapshot().bySession[reference.sessionId]?.layout.expanded ?? false;
+      if (next && !expanded) onExpanded();
+      expanded = next;
+    }
+    unwatch = store?.subscribe(check);
+    check();
+  }
+  const unsubscribe = compat.subscribeRightbarSlot(watch);
+  watch();
+  return () => { unsubscribe?.(); unwatch?.(); };
+}
+
+function watchTileRootBinding(bindings, readRoot, request) {
+  let root = readRoot();
+  return bindings.subscribe(() => {
+    const next = readRoot();
+    if (next === root) return;
+    root = next;
+    ++request.current;
+  });
+}
+
+async function connectTileWorkspace(ctx, compat, bindings, { anchor, root, request, workspaceId, options }, commit) {
+  const readRoot = () => tileSessionId(bindings.getSnapshot().targets, anchor);
+  bindings.sync();
+  if (readRoot() !== root) return;
+  const sequence = ++request.current;
+  const isCurrent = () => request.current === sequence && readRoot() === root;
+  let nextId = await ctx.uiWorkspace.connectWorkspace(workspaceId, options);
+  // Storage may already contain the new root before its event reaches this window.
+  bindings.sync();
+  if (!isCurrent()) return;
+  if (compat.hasOtherCardSession(anchor, nextId)) {
+    nextId = await ctx.sessions.create({ workspaceId, ...options });
+    bindings.sync();
+  }
+  if (isCurrent()) commit(nextId, isCurrent);
+}
+
+function sessionTargetId(target) {
+  return typeof target === 'string' ? target : target?.childSessionId;
+}
+
+const collapsedTileRightbar = Object.freeze({ shown: false, fullscreen: false, track: false });
+const noTileSubscription = () => () => {};
+const emptyTileReference = () => null;
+const noTileInput = () => false;
+const tileActiveTerminal = '[data-terminal] [data-state="running"], [data-terminal] [data-running="true"]';
+const readTileRow = (byId, id) => Object.hasOwn(byId, id) ? byId[id] : undefined;
+
+function createNativeTileComponents(React, ctx, compat, bindings, { Button, PaneMessage, TileLineage, statusLabels }) {
+  const { createElement: h, useState, useEffect, useLayoutEffect, useMemo, useRef, useCallback, useSyncExternalStore } = React;
+  const sessions = ctx.sessions;
+  const terminalService = ctx.get?.('webTerminals');
+  const win = typeof window === 'undefined' ? globalThis : window;
+  const observers = createTileObserverPool(win);
+  const activation = createTileActivationQueue(win);
+
+  class TileContentBoundary extends React.Component {
+    constructor(props) { super(props); this.state = { failed: false }; }
+    static getDerivedStateFromError() { return { failed: true }; }
+    componentDidCatch(error) { console.warn('[dsh-tile-layout] Native conversation failed', error); }
+    render() {
+      const { children, retry, t } = this.props;
+      return this.state.failed ? h(PaneMessage, { text: t('nativeLoadError'), retry, t }) : children;
+    }
+  }
+
+  function TileRightbar({ card, renderSlot, width, onPresentation, onRetainedTabs }) {
+    const owner = useMemo(() => compat.rightbarOwner(card, onPresentation), [card, onPresentation]);
+    const retainedTabs = useRef(0);
+    const [store, setStore] = useState(undefined);
+    const retainTab = useCallback((_tabId, signal) => {
+      if (signal.aborted) return () => {};
+      let held = true;
+      onRetainedTabs(++retainedTabs.current > 0);
+      function release() {
+        if (!held) return;
+        held = false;
+        signal.removeEventListener('abort', release);
+        onRetainedTabs(--retainedTabs.current > 0);
+      }
+      signal.addEventListener('abort', release, { once: true });
+      return release;
+    }, [onRetainedTabs]);
+
+    useLayoutEffect(() => {
+      // Slot store adoption happens during the seat's render. Flush only once
+      // the seat commits, including requests made before a store existed.
+      let timer;
+      let attempts = 0;
+      function commit() {
+        const adopted = compat.adoptedStore(card.sessionId);
+        if (adopted && compat.flushRightbar(card)) setStore(adopted);
+        else if (++attempts < 10) timer = setTimeout(commit, 50);
+      }
+      commit();
+      return () => { clearTimeout(timer); onRetainedTabs(false); };
+    }, [card, onRetainedTabs]);
+    const subscribe = useCallback(listener => store?.subscribe(listener) ?? noTileSubscription(), [store]);
+    const getSnapshot = useCallback(() => store?.getSnapshot(), [store]);
+    const snapshot = useSyncExternalStore(subscribe, getSnapshot);
+    const layout = snapshot?.bySession[card.sessionId]?.layout;
+    const tabs = layout?.tabs;
+    const floating = Boolean(layout?.floats?.length);
+    useEffect(() => {
+      const terminals = Object.values(tabs ?? {}).filter(tab => tab.kind === 'terminal');
+      card.setRightbarActivity(floating || terminals.length > 0);
+      const unwatch = terminals.length > 0 && terminalService?.watch?.(card.sessionId, entries => {
+        const running = terminals.some(tab => {
+          const bound = terminalService.boundTerminal?.(card.sessionId, tab.contentId);
+          return bound === undefined || entries.some(entry => entry.id === bound && entry.state === 'running');
+        });
+        card.setRightbarActivity(floating || running);
+      });
+      return () => { if (unwatch) unwatch(); card.setRightbarActivity(false); };
+    }, [card, tabs, floating]);
+
+    return h('div', { className: 'dsh-st-rightbar', 'data-tile-rightbar': '' },
+      renderSlot('rightbar.session', {
+        ...owner, width: Math.max(1, Math.min(Math.round(width * 0.42), 420)),
+        viewportWidth: width, canShow: true, active: true, retainTab,
+      }));
+  }
+
+  function ScopedPane({
+    card, summaryBlank, title, status, t, width, rightbarMounted, presentation, onPresentation, onRetainedTabs,
+    retry, failed, sessionId, useSession, useConversation, useInput = noTileInput, inputActions, renderSlot, renderFactorySlot,
+  }) {
+    // These selectors belong to the explicit SessionProvider above this slot.
+    const session = useSession(value => value);
+    const conversation = useConversation(value => value);
+    const submitting = useInput(value => ['adjudicating', 'submitting', 'sending'].includes(value?.phase));
+    useLayoutEffect(() => compat.bindCardSubmit(card, inputActions), [card, inputActions]);
+    useLayoutEffect(() => {
+      if (!submitting) return;
+      card.setSubmitting(true);
+      compat.engageCard(card.anchor);
+      return () => card.setSubmitting(false);
+    }, [card, submitting]);
+    const { phase, hero } = tileConversationPhase(sessionId, session, conversation, summaryBlank);
+    const { canRenderNativeHeader: nativeHeader, canRenderNativeRightbar: nativeRightbar } =
+      useSyncExternalStore(compat.subscribeSlots, compat.getSlotFlags);
+    const showContent = hero || (!failed && session?.openState !== 'error');
+    const syncChatInert = useCallback(node => {
+      if (node) syncElementInert(node, presentation.fullscreen);
+    }, [presentation.fullscreen]);
+    function expand(event) {
+      if (nativeRightbar && event.target.closest?.('[data-sidebar-right-expand]')) card.openRightbar();
+    }
+    return h('div', {
+      className: 'dsh-st-native', 'data-phase': phase, 'data-native-rightbar': nativeRightbar || undefined,
+      'data-rightbar-open': presentation.shown || undefined,
+      'data-rightbar-fullscreen': presentation.fullscreen || undefined,
+      'data-rightbar-track': presentation.track || undefined,
+    },
+    h('div', { ref: syncChatInert, className: 'dsh-st-native-chat' },
+      h('div', { className: 'dsh-st-native-header', onClickCapture: expand },
+        nativeHeader ? renderSlot('conversation.header', {}) : h('div', { className: 'dsh-st-fallback-header' },
+          h('strong', { title }, title), h('span', { className: 'dsh-st-session-status', 'data-status': status }, t(statusLabels[status])),
+          h(Button, { icon: 'rightbar', label: t(nativeRightbar ? 'openRightbar' : 'rightbarUnavailable'),
+            disabled: !nativeRightbar || presentation.shown, onClick: () => compat.revealRightbar(card) }))),
+      showContent ? renderFactorySlot('conversation.content', { variant: 'main', phase, hero })
+        : h(PaneMessage, { text: t('nativeLoadError'), retry, t })),
+    rightbarMounted && nativeRightbar && h(TileRightbar, {
+      card, renderSlot, width, onPresentation, onRetainedTabs,
+    }));
+  }
+
+  const TileCard = React.memo(function TileCard({
+    anchor, mobile, hidden, modal, scrollRoot, position, measured, dragging, drop, actions,
+    reorderable, canGoBack, canGoForward, useSessions, useSessionStatus, workspaceOf, archived, ready, t, SessionProvider, renderSlot
+  }) {
+    const readRoot = useCallback(() => tileSessionId(bindings.getSnapshot().targets, anchor), [anchor]);
+    const root = useSyncExternalStore(bindings.subscribe, readRoot);
+    const [navigation, setNavigation] = useState();
+    const target = navigation?.root === root ? navigation.target : root;
+    const id = sessionTargetId(target);
+    const title = useSessions(state => readTileRow(state.byId, id)?.displayTitle) || t('untitled');
+    const summaryBlank = useSessions(state => readTileRow(state.byId, id)?.blank);
+    const unavailable = useSessions(state => {
+      const row = readTileRow(state.byId, id);
+      if (typeof target === 'string') return sessionAvailability(row, archived.has(id), ready);
+      if (archived.has(id)) return 'archived';
+      return row?.formatStatus === 'migration-required' ? 'migration' : null;
+    });
+    const catalogRunning = useSessionStatus(state => state.get(id)?.running === true);
+    const pendingInteraction = useSessionStatus(state => state.get(id)?.pendingInteraction != null);
+    const status = pendingInteraction ? 'waiting' : catalogRunning ? 'running' : unavailable ? 'unknown' : 'idle';
+    const node = useRef(null);
+    const prepared = useRef(null);
+    const ownedReference = useRef(null);
+    const request = useRef(0);
+    const workspaceSource = useRef();
+    const [near, setNear] = useState(false);
+    const [inScrollport, setInScrollport] = useState(false);
+    const [awake, setAwake] = useState(false);
+    const [attempt, retryAttempt] = useState(0);
+    const [retained, setRetained] = useState(null);
+    const [error, setError] = useState(null);
+    const [rightbarFor, setRightbarFor] = useState(null);
+    const [rightbarPresentation, setPresentation] = useState(null);
+    const [retainedTabs, setRetainedTabs] = useState(false);
+    const [rightbarActivity, setRightbarActivity] = useState(false);
+    const [focused, setFocused] = useState(false);
+    const [submitting, setSubmitting] = useState(false);
+    const [width, setWidth] = useState(768);
+    const inView = !hidden && (mobile || inScrollport);
+    const inert = tileCardInert({ hidden, modal, inView, editing: focused, dragging });
+    const inViewRef = useRef(inView);
+    const presence = useRef(null);
+    const reference = retained?.target === target && retained.attempt === attempt && awake && !unavailable
+      && retained.reference === ownedReference.current ? retained.reference : undefined;
+    const binding = reference?.binding.session;
+    const subscribeBinding = useCallback(listener => binding?.subscribe(listener) ?? noTileSubscription(), [binding]);
+    const readBinding = useCallback(() => binding?.getSnapshot(), [binding]);
+    const localSession = useSyncExternalStore(subscribeBinding, readBinding);
+    const { canRenderNativeRightbar } = useSyncExternalStore(compat.subscribeSlots, compat.getSlotFlags);
+    const rightbarMounted = canRenderNativeRightbar && rightbarFor === id;
+    const presentation = canRenderNativeRightbar && rightbarPresentation?.id === id
+      ? rightbarPresentation : collapsedTileRightbar;
+    const failed = error?.target === target && error.attempt === attempt;
+    const held = tileMustStayMounted({
+      running: catalogRunning || localSession?.running,
+      pendingInteraction,
+      submitting: submitting || localSession?.awaitingFirstTurn || localSession?.pendingSubmissions?.length,
+      rightbarOpen: presentation.shown,
+      terminalActive: retainedTabs || rightbarActivity || Boolean(node.current?.querySelector(tileActiveTerminal)),
+      focused: focused && !hidden && !modal,
+    });
+
+    const resetRightbar = useCallback(() => {
+      setRightbarFor(null);
+      setPresentation(null);
+      setRetainedTabs(false);
+      setRightbarActivity(false);
+    }, []);
+    useLayoutEffect(() => watchTileRootBinding(bindings, readRoot, request), [readRoot]);
+    useLayoutEffect(() => {
+      if (!canRenderNativeRightbar) resetRightbar();
+      else if (reference) return observeTileRightbar(compat, reference, () => setRightbarFor(id));
+    }, [canRenderNativeRightbar, reference, id, resetRightbar]);
+    useLayoutEffect(() => { inViewRef.current = inView && !modal; }, [inView, modal]);
+    useLayoutEffect(() => { syncElementInert(node.current, inert); }, [inert]);
+    useLayoutEffect(() => {
+      const lifecycle = createTilePresence(next => {
+        setAwake(next);
+        if (!next) setRightbarFor(null);
+      }, { activation });
+      presence.current = lifecycle;
+      return () => { lifecycle.dispose(); presence.current = null; };
+    }, []);
+    useLayoutEffect(() => {
+      presence.current.update({
+        near: near && !hidden, visible: inView, held, requested: rightbarMounted && !reference && !failed,
+        immediate: focused || mobile || position === 0, position,
+      });
+    }, [near, inView, hidden, awake, held, rightbarMounted, reference, failed, focused, mobile, position]);
+    useEffect(() => observers.observe(node.current, scrollRoot.current, {
+      setNear,
+      setInScrollport,
+      updateWidth() { const next = node.current?.clientWidth; if (next > 0) setWidth(next); },
+    }), [scrollRoot]);
+    useLayoutEffect(() => () => {
+      ++request.current;
+      prepared.current?.release();
+      prepared.current = null;
+    }, []);
+    const navigate = useCallback(next => {
+      const nextId = sessionTargetId(next);
+      if (typeof nextId !== 'string' || nextId === id) return;
+      ++request.current;
+      prepared.current?.release();
+      prepared.current = null;
+      const address = typeof next === 'string' ? sessions.subagentAddress?.(nextId) : next;
+      resetRightbar();
+      setNavigation({ root, target: address ?? next });
+    }, [id, root, resetRightbar]);
+
+    const openWorkspace = useCallback((workspaceId, beforeOpen, options) => connectTileWorkspace(
+      ctx, compat, bindings, { anchor, root, request, workspaceId, options }, (nextId, isCurrent) => {
+        if (nextId === id) { beforeOpen?.(nextId); return; }
+        const next = sessions.retain(nextId, { source: 'tileLayout' });
+        // Keep the exact generation alive between the factory's draft handoff and the next commit.
+        void next.ready.catch(() => {});
+        let committed = false;
+        try {
+          if (!isCurrent()) return;
+          beforeOpen?.(nextId);
+          if (!isCurrent()) return;
+          prepared.current?.release();
+          prepared.current = next;
+          resetRightbar();
+          setNavigation({ root: nextId, target: nextId });
+          bindings.bind(anchor, nextId);
+          committed = true;
+        } finally {
+          if (!committed) {
+            if (prepared.current === next) prepared.current = null;
+            next.release();
+          }
+        }
+      }), [anchor, root, id, resetRightbar]);
+    workspaceSource.current = openWorkspace;
+    const card = useMemo(() => ({
+      anchor, rootSessionId: root, sessionId: id, isVisible: () => inViewRef.current,
+      liveReference: () => ownedReference.current?.sessionId === id ? ownedReference.current : undefined,
+      navigate, openWorkspace: (...args) => workspaceSource.current(...args),
+      openRightbar: () => setRightbarFor(id), setRightbarActivity, setSubmitting,
+    }), [anchor, root, id, navigate]);
+    useLayoutEffect(() => compat.registerCard(card), [card]);
+    useLayoutEffect(() => {
+      if (!awake || unavailable) return;
+      const next = prepared.current?.sessionId === id ? prepared.current : undefined;
+      if (next) prepared.current = null;
+      const release = retainTileSession(sessions, target,
+        reference => { ownedReference.current = reference; setRetained({ reference, target, attempt }); },
+        error => {
+          console.warn('[dsh-tile-layout] Session opening failed', error);
+          setError({ target, attempt });
+        }, next);
+      return () => { ownedReference.current = null; release(); };
+    }, [target, id, awake, unavailable, attempt]);
+    const onPresentation = useCallback(({ shown, fullscreen, track }) => {
+      setPresentation(previous => previous && previous.id === id && previous.shown === shown
+        && previous.fullscreen === (shown && fullscreen) && previous.track === track
+        ? previous : { id, shown, fullscreen: shown && fullscreen, track });
+    }, [id]);
+    const retry = () => { setError(null); retryAttempt(value => value + 1); };
+    const capture = event => {
+      compat.captureCard(anchor, event);
+      if ((event.type === 'pointerdown' || event.type === 'click' || event.type === 'focus')
+        && inViewRef.current && !unavailable) presence.current?.activate();
+    };
+
+    return h('article', {
+      ref: node, className: 'dsh-st-pane', 'data-tile-session': anchor, 'data-dragging': dragging || undefined,
+      'data-drop': drop || undefined, 'aria-label': title, hidden,
+      style: measured ? { gridColumn: 2 * position + 1, gridRow: 1 } : undefined,
+      onPointerDownCapture: capture, onClickCapture: capture, onKeyDownCapture: capture, onContextMenuCapture: capture,
+      onFocusCapture: event => { capture(event); setFocused(true); },
+      onBlurCapture: event => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false);
+      },
+      onDragOver: event => actions.dragOver(anchor, event),
+      onDrop: event => actions.drop(anchor, event),
+    },
+    h('div', { className: 'dsh-st-pane-head' },
+      !mobile && reorderable && h(Button, {
+        className: 'dsh-st-grip', icon: 'grip', label: t('drag'), draggable: true,
+        onDragStart: event => actions.startDrag(anchor, event),
+        onDragEnd: actions.endDrag,
+        onKeyDown: event => actions.step(anchor, event),
+      }),
+      h(TileLineage, { sessionId: root, displayedId: id, workspaceOf, title, t, sessions, useSessions, useSessionStatus, navigate }),
+      mobile && reorderable && h('span', { className: 'dsh-st-mobile-nav' },
+        h(Button, { icon: 'prev', label: t('prev'), disabled: !canGoBack, onClick: () => actions.navigate(anchor, -1) }),
+        h(Button, { icon: 'next', label: t('next'), disabled: !canGoForward, onClick: () => actions.navigate(anchor, 1) })),
+      (unavailable === null || unavailable === 'migration') && h(Button, {
+        icon: 'open', label: t('open'), onClick: () => compat.runWithMainNavigationBypass(() => ctx.uiWorkspace.openSession(target)),
+      }),
+      h(Button, { icon: 'close', label: t('remove'), onClick: () => actions.remove(anchor) })),
+    h('div', { className: 'dsh-st-pane-body' },
+      unavailable ? h(PaneMessage, { text: t(unavailable), busy: unavailable === 'loading', t })
+        : reference ? h(TileContentBoundary, { key: `${id}:${attempt}`, retry, t },
+          h(SessionProvider, { session: reference, empty: emptyTileReference },
+            renderSlot(TILE_SESSION_SLOT, { card, summaryBlank, title, status, t, width, rightbarMounted, presentation,
+              onPresentation, onRetainedTabs: setRetainedTabs, retry, failed })))
+          : h(PaneMessage, { text: t(failed ? 'nativeLoadError' : 'loading'), busy: !failed, retry: failed ? retry : undefined, t })));
+  });
+
+  return { TileCard, ScopedPane };
 }
 
 const lineageRow = (rows, id) => rows && Object.hasOwn(rows, id) ? rows[id] : undefined;
@@ -1155,7 +1940,7 @@ function tileLineage(byId, rootSessionId, displayedId) {
 
   const incomplete = chain[0]?.id !== rootSessionId;
   if (incomplete) {
-    // Keep the saved root reachable while the iframe's child metadata arrives.
+    // Keep the saved root reachable while the child metadata arrives.
     const root = { id: rootSessionId, title: lineageRow(byId, rootSessionId)?.displayTitle };
     if (chain[0]?.child) {
       const first = chain[0];
@@ -1221,7 +2006,7 @@ function tileCatalogTree(snapshot, statuses, rootId, expanded, ancestors = new S
       : !external && summary?.projectionValues?.subagentTiming?.lastTurnCompleted === true ? 'done' : 'idle';
     const name = entry.name || entry.id;
     nodes.push({
-      id: entry.id, parentId: rootId, external, status, summary, expandable, branch,
+      id: entry.id, parentId: rootId, mode: entry.mode, external, status, summary, expandable, branch,
       title: entry.label || summary?.displayTitle || name,
       detail: name,
       childState: childCatalog?.state,
@@ -1352,7 +2137,9 @@ function createTileLineage(React, createPortal, { IconCheckOutlineRegular, IconC
         const activity = t(node.external ? 'subagentExternal' : lineageStatusLabels[node.status]);
         const secondary = [node.detail, node.external ? activity : '', migration ? t('subagentMigration') : '']
           .filter(Boolean).join(' · ');
-        const open = () => { if (!node.external) select(node.id, node.parentId); };
+        const open = () => {
+          if (!node.external) select({ childSessionId: node.id, parentSessionId: node.parentId, mode: node.mode });
+        };
         return h('div', { key: node.id, className: 'dsh-st-lineage-node' },
           h('div', {
             role: 'treeitem', className: 'dsh-st-lineage-item', tabIndex: node.external ? -1 : 0,
@@ -1490,30 +2277,11 @@ function createTileLineage(React, createPortal, { IconCheckOutlineRegular, IconC
         event.preventDefault();
         close(menuRef.current?.contains(document.activeElement));
       }
-      function enterFrame() { close(); }
       document.addEventListener('pointerdown', pointerDown, true);
       document.addEventListener('keydown', dismiss);
-      const detach = Array.from(document.querySelectorAll('iframe[data-dsh-tile-layout]'), frame => {
-        let inner;
-        function listen() {
-          inner?.removeEventListener('pointerdown', enterFrame, true);
-          inner?.removeEventListener('keydown', dismiss);
-          inner = frame.contentDocument;
-          inner?.addEventListener('pointerdown', enterFrame, true);
-          inner?.addEventListener('keydown', dismiss);
-        }
-        frame.addEventListener('load', listen);
-        listen();
-        return () => {
-          frame.removeEventListener('load', listen);
-          inner?.removeEventListener('pointerdown', enterFrame, true);
-          inner?.removeEventListener('keydown', dismiss);
-        };
-      });
       return () => {
         document.removeEventListener('pointerdown', pointerDown, true);
         document.removeEventListener('keydown', dismiss);
-        detach.forEach(remove => remove());
       };
     }, [trigger]);
 
@@ -1616,13 +2384,17 @@ function createTileLineage(React, createPortal, { IconCheckOutlineRegular, IconC
         h('path', { d: switcherPath, stroke: 'currentColor', strokeWidth: 1.5 }))),
       open && h(TileCatalogMenu, {
         id, rootId: segment.parentId, selectedId: displayedId, trigger, focusIntent, close, cancelClose, scheduleClose: endHover,
-        select: (target, parent) => { close(true); navigate(target, parent); },
+        select: target => { close(true); navigate(target); },
         sessions, useSessions, useSessionStatus, t,
       }));
   }
 
-  return function TileLineage({ sessionId, displayedId, byId, workspaceOf, title, t, sessions, useSessions, useSessionStatus, navigate }) {
-    const { chain, incomplete } = useMemo(() => tileLineage(byId, sessionId, displayedId), [byId, sessionId, displayedId]);
+  return function TileLineage({ sessionId, displayedId, workspaceOf, title, t, sessions, useSessions, useSessionStatus, navigate }) {
+    const { chain, incomplete } = useSessions(state => tileLineage(state.byId, sessionId, displayedId),
+      (a, b) => a.incomplete === b.incomplete && a.chain.length === b.chain.length && a.chain.every((part, i) => {
+        const other = b.chain[i];
+        return part.id === other.id && part.title === other.title && part.child === other.child && part.parentId === other.parentId;
+      }));
     useEffect(() => {
       if (incomplete) void sessions.refreshProjections(sessionId).catch(error =>
         console.warn('[dsh-tile-layout] Could not refresh the tile session lineage', error));
@@ -1652,8 +2424,13 @@ function createTileLineage(React, createPortal, { IconCheckOutlineRegular, IconC
 }
 
 
+function newTileAnchor() {
+  return 'tile:' + (globalThis.crypto?.randomUUID?.()
+    ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
+}
+
 function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
-  const { createElement: h, useEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
+  const { createElement: h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
   const panel = 'dsh-tile-layout';
   const mobileQuery = '(max-width: 767px), (max-width: 950px) and (pointer: coarse)';
   const Splitter = createSplitter(React);
@@ -1693,8 +2470,8 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
       h('span', null, text), retry && h(Button, { className: 'dsh-st-secondary', onClick: retry }, t('retry')));
   }
   function canSwipe(target, boundary) {
-    if (!(target instanceof Element)
-      || target.closest('a,button,input,textarea,select,[contenteditable],[role=button],[role=menu],pre,table,.dsh-st-dock,.dsh-st-tabs')) return false;
+    if (!(target instanceof Element) || !boundary.contains(target)
+      || target.closest('a,button,input,textarea,select,[contenteditable],[role=button],[role=menu],pre,table,[data-tile-rightbar],[data-conversation-tabs]')) return false;
     for (let node = target; node && node !== boundary; node = node.parentElement) {
       if (node.scrollWidth > node.clientWidth + 3 && /auto|scroll/.test(getComputedStyle(node).overflowX)) return false;
     }
@@ -1704,9 +2481,6 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
   return {
     inject: ['slots', 'layout', 'locale', 'sessions', 'uiWorkspace', 'workspaces'],
     apply(ctx) {
-      const embedded = nativeFrameTarget(window);
-      if (embedded) { installNativeTilePage(ctx, React, window, embedded); return; }
-      const NativeFrame = createNativeFrame(React, Button);
       let store, sizes, bindings;
       ctx.effect(() => {
         store = createOrderStore(() => window.localStorage, window);
@@ -1714,6 +2488,22 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
         bindings = createSessionBindingStore(() => window.localStorage, window);
         return () => { store.dispose(); sizes.dispose(); bindings.dispose(); };
       }, `${panel}: browser preferences`);
+      const compat = createTileHostCompat(ctx, window, panel);
+      ctx.effect(compat.install, `${panel}: native host compatibility`);
+      // Installed client modules get a Cordis Context. The dynamic package
+      // facade has no inject verb, so optional bridges can remain dormant there.
+      if ('inject' in ctx) {
+        ctx.inject(['sidebarRight'], scope => {
+          scope.effect(() => compat.bindRightbar(scope.sidebarRight), `${panel}: rightbar compatibility`);
+        });
+        ctx.inject(['inputTriggers'], scope => {
+          scope.effect(() => compat.bindInputTriggers(scope.inputTriggers), `${panel}: input warm compatibility`);
+        });
+        ctx.inject(['remote', 'remote.commands'], scope => {
+          scope.effect(() => compat.bindCommands(scope), `${panel}: command list compatibility`);
+        });
+      }
+      const { TileCard, ScopedPane } = createNativeTileComponents(React, ctx, compat, bindings, { Button, PaneMessage, TileLineage, statusLabels });
       ctx.effect(() => ctx.locale.register(panel, dictionaries), `${panel}: locales`);
       const label = ctx.locale.bind(panel);
       const useOrder = () => useSyncExternalStore(store.subscribe, store.getSnapshot);
@@ -1723,7 +2513,7 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
         // its storage events. Join against current preferences, not stale React.
         store.sync(); bindings.sync(); sizes.sync();
         const anchor = chooseSessionTile(store.getSnapshot().order, bindings.getSnapshot().targets, sessionId,
-          () => `tile:${nativeFrameToken()}`);
+          newTileAnchor);
         beforeAdd?.(anchor);
         bindings.bind(anchor, sessionId);
         store.prepend(anchor);
@@ -1745,13 +2535,13 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
           }, h(Icon, { name: selected ? 'tilesSelected' : 'tiles' })));
       }
 
-      function Panel({ useSessions, useSessionStatus = () => undefined, useWorkspaces, t }) {
+      function Panel({ useSessions, useSessionStatus, useWorkspaces, t, SessionProvider, renderSlot }) {
+        const [manage, setManage] = useState(false);
         const { order, saveFailed } = useOrder();
         const { targets, saveFailed: bindingFailed } = useBindings();
-        const rootOf = id => tileSessionId(targets, id);
         const { sizing, saveFailed: sizingFailed } = useSyncExternalStore(sizes.subscribe, sizes.getSnapshot);
-        const ids = useSessions(state => state.ids);
-        const byId = useSessions(state => state.byId);
+        const ids = useSessions(state => manage ? state.ids : undefined);
+        const byId = useSessions(state => manage ? state.byId : undefined);
         const sessionPhase = useSessions(state => state.phase);
         const archivedIds = useWorkspaces(state => state.archivedSessionIds);
         const workspaceList = useWorkspaces(state => state.items);
@@ -1764,10 +2554,8 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
         }, [workspaceList]);
         const ready = sessionPhase === 'ready' && workspacePhase === 'ready';
         const rowOf = id => Object.hasOwn(byId, id) ? byId[id] : undefined;
-        const titleOf = id => rowOf(id)?.displayTitle || t('untitled');
         const availability = id => sessionAvailability(rowOf(id), archived.has(id), ready);
 
-        const [manage, setManage] = useState(false);
         const [newBusy, setNewBusy] = useState(false);
         const [newError, setNewError] = useState(false);
         const [revealId, setRevealId] = useState(null);
@@ -1776,11 +2564,9 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
         const [runStatus, setRunStatus] = useState('');
         const statuses = useSessionStatus(state => manage ? state : undefined);
         const [activeId, setActiveId] = useState(null);
-        const [frameSessions, setFrameSessions] = useState(() => Object.create(null));
-        const pendingRoots = useRef(new Map());
-        const frameCommands = useRef(new Map()).current;
         const [mobile, setMobile] = useState(() => window.matchMedia(mobileQuery).matches);
         const [viewport, setViewport] = useState({ width: 0, height: 0 });
+        const lastViewportWidth = useRef(0);
         const [preview, setPreview] = useState(null);
         const [dragging, setDragging] = useState(null);
         const [dragOver, setDragOver] = useState(null);
@@ -1808,6 +2594,7 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
           const read = () => {
             const width = Math.max(0, element.clientWidth - 2 * TILE_GAP);
             const height = Math.max(0, element.clientHeight);
+            lastViewportWidth.current = width;
             setViewport(previous => width === previous.width && height === previous.height ? previous : { width, height });
           };
           read();
@@ -1821,19 +2608,65 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
         useEffect(() => {
           if (activeId !== current) setActiveId(current ?? null);
         }, [activeId, current]);
-        function navigate(offset) {
-          const target = order[index + offset];
-          if (target) setActiveId(target);
-        }
-        function retainDesktopWidths() {
+        const retainDesktopWidths = useCallback(() => {
           const currentSizing = sizes.getSnapshot().sizing;
           if (mobile) return currentSizing; // Never store a mobile projection.
-          const measuredWidth = Math.max(0, (gridWindowRef.current?.clientWidth ?? 0) - 2 * TILE_GAP) || viewport.width;
+          const measuredWidth = Math.max(0, (gridWindowRef.current?.clientWidth ?? 0) - 2 * TILE_GAP) || lastViewportWidth.current;
           if (measuredWidth <= 0) return currentSizing;
           const next = retainSessionWidths(currentSizing, store.getSnapshot().order, measuredWidth);
           if (next !== currentSizing) sizes.save(next);
           return next;
-        }
+        }, [mobile]);
+        const cardActions = useMemo(() => {
+          function endDrag() {
+            drag.current = null;
+            setDragging(null);
+            setDragOver(null);
+          }
+          return {
+            endDrag,
+            startDrag(anchor, event) {
+              drag.current = anchor;
+              setDragging(anchor);
+              event.dataTransfer.effectAllowed = 'move';
+              event.dataTransfer.setData('application/x-dsh-tile-layout', anchor);
+            },
+            dragOver(anchor, event) {
+              if (!drag.current || drag.current === anchor) { setDragOver(null); return; }
+              event.preventDefault();
+              event.dataTransfer.dropEffect = 'move';
+              setDragOver(anchor);
+            },
+            drop(anchor, event) {
+              if (!drag.current) return;
+              event.preventDefault();
+              store.move(drag.current, anchor);
+              endDrag();
+            },
+            step(anchor, event) {
+              const { order } = store.getSnapshot();
+              const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -order.length, ArrowDown: order.length }[event.key];
+              if (offset === undefined) return;
+              event.preventDefault();
+              event.stopPropagation();
+              store.step(anchor, offset);
+              if (store.getSnapshot().order !== order) setRevealId(anchor);
+            },
+            navigate(anchor, offset) {
+              const { order } = store.getSnapshot();
+              const index = order.indexOf(anchor);
+              if (index >= 0 && order[index + offset]) setActiveId(order[index + offset]);
+            },
+            remove(anchor) {
+              const { order } = store.getSnapshot();
+              const index = order.indexOf(anchor);
+              if (index < 0) return;
+              retainDesktopWidths();
+              setActiveId(active => (active ?? order[0]) === anchor ? order[index + 1] ?? order[index - 1] ?? null : active);
+              store.toggle(anchor);
+            },
+          };
+        }, [retainDesktopWidths]);
         function prepareAddedWidth(id) {
           const saved = retainDesktopWidths();
           if (mobile || Object.hasOwn(saved.paneWidths ?? {}, id)) return;
@@ -1843,28 +2676,9 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
           const anchor = joinSession(sessionId, prepareAddedWidth);
           setActiveId(anchor); setRevealId(anchor);
         }
-        function frameNavigated(anchor, next, rootHint) {
-          if (!store.getSnapshot().order.includes(anchor)) return;
-          setFrameSessions(old => old[anchor] === next ? old : Object.assign(Object.create(null), old, { [anchor]: next }));
-          const liveRows = ctx.sessions.list.getSnapshot().byId;
-          reconcileTileRoot(anchor, next, rootHint, liveRows, pendingRoots.current, bindings);
-        }
-        useEffect(() => {
-          for (const [anchor, next] of pendingRoots.current) {
-            if (!order.includes(anchor)) { pendingRoots.current.delete(anchor); continue; }
-            if (!Object.hasOwn(byId, next)) continue;
-            reconcileTileRoot(anchor, next, undefined, byId, pendingRoots.current, bindings);
-          }
-        }, [byId, order]);
         function toggle(id) {
-          const present = store.getSnapshot().order.includes(id);
-          if (present) {
-            retainDesktopWidths();
-            if (id === current) setActiveId(order[index + 1] ?? order[index - 1] ?? null);
-            store.toggle(id);
-          } else {
-            addSession(id);
-          }
+          if (store.getSnapshot().order.includes(id)) cardActions.remove(id);
+          else addSession(id);
         }
         function showManage() {
           if (createPending.current) return;
@@ -1891,7 +2705,8 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
           const include = (order, targets) => {
             for (const anchor of order) {
               occupied.add(anchor); occupied.add(tileSessionId(targets, anchor));
-              if (typeof frameSessions[anchor] === 'string') occupied.add(frameSessions[anchor]);
+              const display = compat.displayedSessionOf(anchor);
+              if (display) occupied.add(display);
             }
           };
           include(store.getSnapshot().order, bindings.getSnapshot().targets);
@@ -1899,7 +2714,6 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
           // React stores yet when the previous holder releases the lock.
           try { include(parseOrder(window.localStorage.getItem(STORAGE_KEY)),
             parseSessionBindings(window.localStorage.getItem(SESSION_BINDINGS_KEY))); } catch { /* Memory state still protects this tab. */ }
-          for (const target of pendingRoots.current.values()) occupied.add(target);
           return occupied;
         }
         async function createSession() {
@@ -1923,7 +2737,7 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
             if (mounted.current) setNewBusy(false);
           }
         }
-        useEffect(() => {
+        useLayoutEffect(() => {
           if (!revealId || mobile || manage) return;
           const element = Array.from(gridWindowRef.current?.querySelectorAll('[data-tile-session]') ?? [])
             .find(node => node.dataset.tileSession === revealId);
@@ -1933,11 +2747,6 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
             setRevealId(null);
           }
         }, [revealId, mobile, manage, order]);
-        function endDrag() {
-          drag.current = null;
-          setDragging(null);
-          setDragOver(null);
-        }
         function onTouchStart(event) {
           touch.current = null;
           if (!mobile || event.touches.length !== 1 || !canSwipe(event.target, event.currentTarget)) return;
@@ -1950,12 +2759,9 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
           if (!start || event.touches.length) return;
           const point = Array.from(event.changedTouches).find(value => value.identifier === start.id);
           const direction = point && swipeDirection(point.clientX - start.x, point.clientY - start.y);
-          if (direction) navigate(direction);
+          if (direction) cardActions.navigate(current, direction);
         }
         const visible = mobile ? (current ? [current] : []) : order;
-        // Moving an iframe's DOM subtree reloads its browsing context. Keep
-        // desktop DOM order stable; only gridColumn follows the user's order.
-        const rendered = mobile ? visible : visible.slice().sort();
         const project = projectFilter === 'unassigned' || workspaceList.some(item => `workspace:${item.workspaceId}` === projectFilter)
           ? projectFilter : '';
         const choices = manage ? filterSessionPickerChoices(sessionPickerChoices(order, targets, ids, byId, archived, ready), {
@@ -2081,70 +2887,28 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
             tabIndex: originalGeometry.scrolls && !mobile ? 0 : undefined,
             'aria-label': originalGeometry.scrolls && !mobile ? t('scrollStrip') : undefined,
             role: originalGeometry.scrolls && !mobile ? 'region' : undefined,
+            onTouchStart, onTouchEnd, onTouchCancel: () => { touch.current = null; },
           },
             h('div', { className: 'dsh-st-grid', style: tracks },
-            rendered.map(id => {
-              const position = visible.indexOf(id);
-               const sessionId = rootOf(id);
-               const displayedId = frameSessions[id] ?? sessionId;
-               const title = titleOf(displayedId);
-              const live = typeof frameSessions[id] === 'string';
-               const notReady = live ? null : availability(sessionId);
-              const locked = !live && (notReady === 'loading' || (notReady === null && workspacePhase !== 'ready'));
-              return h('article', {
-                key: id, className: 'dsh-st-pane', 'data-tile-session': id, 'data-dragging': dragging === id || undefined,
-                'data-drop': dragOver === id || undefined, 'aria-label': title,
-                style: measured ? { gridColumn: 2 * (position % columns) + 1, gridRow: 2 * Math.floor(position / columns) + 1 } : undefined,
-                onTouchStart, onTouchEnd, onTouchCancel: () => { touch.current = null; },
-                onDragOver: event => {
-                  if (!drag.current || drag.current === id) { setDragOver(null); return; }
-                  event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDragOver(id);
-                },
-                onDrop: event => {
-                  if (!drag.current) return;
-                  event.preventDefault(); store.move(drag.current, id); endDrag();
-                },
-              },
-              h('div', { className: 'dsh-st-pane-head' },
-                !mobile && order.length > 1 && h(Button, {
-                  className: 'dsh-st-grip', icon: 'grip', label: t('drag'), draggable: true,
-                  onDragStart: event => {
-                    drag.current = id; setDragging(id);
-                    event.dataTransfer.effectAllowed = 'move';
-                    event.dataTransfer.setData('application/x-dsh-tile-layout', id);
-                  },
-                  onDragEnd: endDrag,
-                  onKeyDown: event => {
-                    const offset = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[event.key];
-                    if (offset === undefined) return;
-                    event.preventDefault(); event.stopPropagation(); store.step(id, offset);
-                  },
-                }),
-                h(TileLineage, {
-                  sessionId, displayedId, byId, workspaceOf, title, t, sessions: ctx.sessions, useSessions, useSessionStatus,
-                  navigate: (next, parent) => frameCommands.get(id)?.(next, parent),
-                }),
-                mobile && order.length > 1 && h('span', { className: 'dsh-st-mobile-nav' },
-                  h(Button, { icon: 'prev', label: t('prev'), disabled: index === 0, onClick: () => navigate(-1) }),
-                  h(Button, { icon: 'next', label: t('next'), disabled: index >= order.length - 1, onClick: () => navigate(1) })),
-                (notReady === null || notReady === 'migration') && h(Button, {
-                  icon: 'open', label: t('open'), onClick: () => ctx.uiWorkspace.openSession(displayedId),
-                }),
-                h(Button, { icon: 'close', label: t('remove'), onClick: () => toggle(id) })),
-              h('div', { className: 'dsh-st-pane-body' },
-                locked || notReady
-                  ? h(PaneMessage, { text: t(locked ? 'loading' : notReady), busy: locked, t })
-                  : h(NativeFrame, {
-                    id, sessionId, title, t, commands: frameCommands, onSwipe: direction => { if (mobile) navigate(direction); },
-                    onNavigate: (next, rootHint) => frameNavigated(id, next, rootHint),
-                  })));
-            }),
+             order.map((anchor, position) => h(TileCard, {
+               key: anchor, anchor, mobile, hidden: mobile && anchor !== current, modal: manage, scrollRoot: gridWindowRef,
+               position, measured, dragging: dragging === anchor, drop: dragOver === anchor, actions: cardActions,
+               reorderable: order.length > 1, canGoBack: mobile && position > 0, canGoForward: mobile && position < order.length - 1,
+               workspaceOf, archived, ready, t, useSessions, useSessionStatus, SessionProvider, renderSlot,
+             })),
             measured && Array.from({ length: columns }, (_, index) => columnGrip(index)))))));
 
       }
 
       ctx.slots.inject('main', function* () {
-        yield ctx.slots.register({ name: 'main', key: panel, locale: panel }, Panel);
+        yield ctx.slots.register({
+          name: 'main', key: panel, locale: panel,
+          children: { [TILE_SESSION_SLOT]: { kind: 'single', scope: 'session' } },
+        }, Panel);
+        yield ctx.slots.register({
+          name: TILE_SESSION_SLOT, children: { [TILE_PANE_SLOT]: { kind: 'single', scope: 'session' } },
+        }, ScopedPane);
+        yield compat.bridge(TILE_SESSION_SLOT, ScopedPane);
         // Restore only after main exists. Reverse disposal unsubscribes before
         // removing the entry, so HMR cannot clear the saved active-page flag.
         yield rememberTilePanel(ctx.layout, () => window.sessionStorage, panel);
@@ -2159,7 +2923,7 @@ function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
   };
 }
 
-    return createTilePlugin(require('react'), ".dsh-st {\n  box-sizing: border-box;\n  display: flex;\n  flex: 1 1 0;\n  overflow: hidden;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n  padding-top: var(--dsh-frame-top-clearance, 0px);\n  /* The host frame already paints the active theme (which may be translucent\n     over a wallpaper). A second ground here would cover that effect. */\n  color: var(--dsw-alias-label-primary);\n}\n/* The mobile tile rail already reserves the shell opener's inline band.\n   Remove only this Web panel's extra 48px row, not native caption space. */\nhtml:not([data-platform]):not([data-windows-titlebar]) [data-global-panel]:has(.dsh-st[data-mobile='true']) {\n  padding-top: 0 !important;\n}\nhtml:not([data-platform]):not([data-windows-titlebar]) .dsh-st[data-mobile='true'] {\n  padding-top: 0;\n}\nhtml:not([data-platform]):not([data-windows-titlebar]) .dsh-st[data-mobile='true'] .dsh-st-tools {\n  flex-basis: max(48px, var(--dsh-frame-leading-clearance, 48px));\n}\n.dsh-st .dsh-st-pane-head {\n  display: flex;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 8px;\n  border-bottom: 1px solid var(--dsw-alias-border-l1);\n}\n.dsh-st .dsh-st-workspace { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; }\n.dsh-st .dsh-st-tools {\n  box-sizing: border-box;\n  display: flex;\n  flex: 0 0 44px;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  padding: 6px 3px;\n  border-inline-end: 1px solid var(--dsw-alias-border-l1);\n}\n.dsh-st .dsh-st-tools .dsh-st-btn { min-width: 36px; min-height: 36px; padding: 0; }\n.dsh-st .dsh-st-tools .dsh-st-btn[aria-expanded='true'] {\n  color: var(--dsw-alias-brand-text);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n.dsh-st .dsh-st-stage { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }\n.dsh-st .dsh-st-picker-head { display: flex; align-items: center; gap: 12px; margin-block-end: 12px; }\n.dsh-st .dsh-st-picker-head h2 { flex: 1; margin: 0; min-width: 0; font-size: 16px; }\n.dsh-st .dsh-st-session-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  width: min(760px, calc(100vw - 32px));\n  max-height: min(88dvh, 720px);\n  margin: auto;\n  padding: 0;\n  color: var(--dsw-alias-label-primary);\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 12px;\n}\n.dsh-st .dsh-st-session-dialog:not([open]) { display: none; }\n.dsh-st .dsh-st-session-dialog[open] { display: flex; flex-direction: column; }\n.dsh-st .dsh-st-session-dialog::backdrop {\n  background: color-mix(in srgb, var(--dsw-alias-bg-base) 65%, transparent);\n  backdrop-filter: blur(3px);\n}\n.dsh-st .dsh-st-session-dialog .dsh-st-picker { flex: 1 1 auto; width: 100%; }\n.dsh-st .dsh-st-session-dialog .dsh-st-picker-head {\n  position: sticky;\n  top: 0;\n  z-index: 1;\n  background: var(--dsw-alias-bg-layer-1);\n}\n@media (pointer: coarse) {\n  .dsh-st .dsh-st-tools { flex-basis: 48px; }\n  .dsh-st .dsh-st-tools .dsh-st-btn { min-width: 40px; min-height: 40px; }\n}\n.dsh-st .dsh-st-empty h2, .dsh-st .dsh-st-muted { margin: 0; }\n.dsh-st .dsh-st-muted { color: var(--dsw-alias-label-secondary); font-size: 13px; }\n.dsh-st .dsh-st-btn {\n  display: inline-flex;\n  flex: 0 0 auto;\n  align-items: center;\n  justify-content: center;\n  gap: 7px;\n  min-width: 30px;\n  min-height: 30px;\n  padding: 0 6px;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  color: var(--dsw-alias-label-secondary);\n  white-space: nowrap;\n  font: inherit;\n  font-size: 13px;\n  cursor: pointer;\n}\n.dsh-st .dsh-st-btn.dsh-st-secondary {\n  padding-inline: 10px;\n  color: var(--dsw-alias-label-primary);\n  border-color: var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.dsh-st .dsh-st-btn:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }\n.dsh-st .dsh-st-btn:disabled { opacity: .42; cursor: default; }\n.dsh-st .dsh-st-btn:focus-visible, .dsh-st .dsh-st-search:focus-visible,\n.dsh-st .dsh-st-filter:focus-visible, .dsh-st .dsh-st-choice input:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: 2px;\n}\n.dsh-st .dsh-st-btn.dsh-st-grip { cursor: grab; touch-action: none; }\n.dsh-st .dsh-st-btn.dsh-st-grip:active { cursor: grabbing; }\n.dsh-st .dsh-st-btn svg { flex-shrink: 0; pointer-events: none; }\n.dsh-st .dsh-st-grid-window {\n  flex: 1 1 0;\n  min-width: 0;\n  min-height: 0;\n  overflow-x: auto;\n  overflow-y: hidden;\n  overscroll-behavior: contain;\n}\n.dsh-st .dsh-st-grid-window[hidden] { display: none; }\n.dsh-st .dsh-st-grid {\n  box-sizing: border-box;\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  grid-template-rows: minmax(0, 1fr);\n  grid-auto-rows: minmax(0, 1fr);\n  align-content: stretch;\n  min-width: 100%;\n  width: max-content;\n  min-height: 0;\n  height: 100%;\n  padding: 12px;\n}\n.dsh-st .dsh-st-splitter {\n  display: grid;\n  place-items: center;\n  touch-action: none;\n  user-select: none;\n  outline: none;\n}\n.dsh-st .dsh-st-splitter[data-axis='x'] { cursor: col-resize; }\n.dsh-st .dsh-st-splitter[data-axis='y'] { cursor: row-resize; }\n.dsh-st .dsh-st-splitter span {\n  border-radius: 4px;\n  background: var(--dsw-alias-border-l2);\n  opacity: 0;\n  transition: opacity 120ms ease;\n}\n.dsh-st .dsh-st-splitter[data-axis='x'] span { width: 3px; height: min(50%, 44px); }\n.dsh-st .dsh-st-splitter[data-axis='y'] span { width: min(50%, 44px); height: 3px; }\n.dsh-st .dsh-st-splitter:hover span, .dsh-st .dsh-st-splitter:focus-visible span, .dsh-st .dsh-st-splitter[data-resizing] span {\n  opacity: 1;\n  background: var(--dsw-alias-brand-primary);\n}\n.dsh-st .dsh-st-splitter:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }\n.dsh-st .dsh-st-pane {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n  overflow: hidden;\n  isolation: isolate;\n  container: dsh-st-tile / inline-size;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 12px;\n  /* All tiles expose the same outer wallpaper/filter rather than painting\n     an independent canvas or an extra ground tint in each card. */\n  background: transparent;\n}\n.dsh-st .dsh-st-pane[data-dragging] { opacity: .62; }\n.dsh-st .dsh-st-pane[data-drop] { border-color: var(--dsw-alias-brand-primary); outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }\n.dsh-st .dsh-st-pane-head { padding: 0 6px; gap: 4px; min-height: 26px; touch-action: pan-y pinch-zoom; }\n.dsh-st .dsh-st-pane-head .dsh-st-btn { min-width: 24px; min-height: 24px; padding-inline: 4px; }\n.dsh-st .dsh-st-pane-head h2 {\n  flex: 1 1 0;\n  min-width: 0;\n  margin: 0 0 0 4px;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 13px;\n  font-weight: 600;\n}\n@media (pointer: coarse) {\n  .dsh-st .dsh-st-pane-head .dsh-st-btn { min-width: 36px; min-height: 36px; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .dsh-st .dsh-st-splitter span { transition: none; }\n}\n.dsh-st .dsh-st-pane-body, .dsh-st .dsh-st-chrome, .dsh-st .dsh-st-native {\n  display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0;\n}\n.dsh-st .dsh-st-viewbar {\n  display: flex;\n  flex: 0 0 auto;\n  align-items: center;\n  justify-content: space-between;\n  min-width: 0;\n  gap: 4px;\n  padding-inline: 10px 7px;\n  border-block-end: 1px solid var(--dsw-alias-border-l1);\n}\n.dsh-st .dsh-st-tabs {\n  display: flex;\n  align-items: stretch;\n  gap: 6px;\n  min-width: 0;\n  overflow-x: auto;\n  overscroll-behavior-x: contain;\n  scrollbar-width: none;\n}\n.dsh-st .dsh-st-tabs button {\n  flex: 0 0 auto;\n  min-height: 34px;\n  padding: 0 9px;\n  border: 0;\n  border-block-end: 2px solid transparent;\n  background: transparent;\n  color: var(--dsw-alias-label-secondary);\n  font: inherit;\n  font-size: 13px;\n  white-space: nowrap;\n  cursor: pointer;\n}\n.dsh-st .dsh-st-tabs button:hover { background: var(--dsw-alias-interactive-bg-hover); }\n.dsh-st .dsh-st-tabs button[aria-selected='true'] {\n  border-block-end-color: var(--dsw-alias-brand-primary);\n  color: var(--dsw-alias-brand-text);\n}\n.dsh-st .dsh-st-tabs button:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -3px; }\n.dsh-st .dsh-st-files-toggle[aria-expanded='true'] {\n  background: var(--dsw-alias-interactive-bg-hover);\n  color: var(--dsw-alias-brand-text);\n}\n.dsh-st .dsh-st-native-frame {\n  position: relative;\n  display: flex;\n  flex: 1 1 0;\n  min-width: 0;\n  min-height: 0;\n  overflow: hidden;\n}\n.dsh-st .dsh-st-native-frame > iframe {\n  display: block;\n  flex: 1 1 0;\n  width: 100%;\n  height: 100%;\n  min-width: 0;\n  min-height: 0;\n  border: 0;\n  visibility: hidden;\n  background: transparent;\n}\n.dsh-st .dsh-st-native-frame > iframe.dsh-st-frame-ready { visibility: visible; }\n/* Let the outer drop target receive a tile reorder anywhere over a pane. */\n.dsh-st[data-reordering='true'] .dsh-st-native-frame > iframe { pointer-events: none; }\n.dsh-st .dsh-st-frame-state {\n  position: absolute;\n  inset: 0;\n  display: flex;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 12px;\n  padding: 16px;\n  text-align: center;\n  font-size: 13px;\n  color: var(--dsw-alias-label-secondary);\n  background: var(--dsw-alias-bg-base);\n}\n.dsh-st .dsh-st-content-row { position: relative; display: flex; flex: 1 1 0; min-width: 0; min-height: 0; }\n.dsh-st .dsh-st-dock {\n  display: flex;\n  flex: 0 0 clamp(220px, 39%, 420px);\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n  overflow: hidden;\n  background: var(--dsw-alias-bg-layer-1);\n  border-inline-start: 1px solid var(--dsw-alias-border-l2);\n}\n.dsh-st .dsh-st-dock-footer { flex: 0 0 auto; padding: 4px 8px; border-block-start: 1px solid var(--dsw-alias-border-l1); }\n.dsh-st .dsh-st-preview { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; }\n.dsh-st .dsh-st-preview-head, .dsh-st .dsh-st-preview-pages {\n  flex: 0 0 auto; display: flex; align-items: center; gap: 5px; padding: 4px 6px;\n  border-block-end: 1px solid var(--dsw-alias-border-l1); font-size: 13px;\n}\n.dsh-st .dsh-st-preview-head strong { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-st .dsh-st-preview-pages { justify-content: center; border-block-end: 0; border-block-start: 1px solid var(--dsw-alias-border-l1); }\n.dsh-st .dsh-st-preview-state { padding: 12px; font-size: 13px; }\n.dsh-st .dsh-st-preview-text { overflow: auto; flex: 1 1 0; min-height: 0; font-family: monospace; font-size: 12px; }\n.dsh-st .dsh-st-preview-text > div { display: flex; min-width: max-content; min-height: 18px; }\n.dsh-st .dsh-st-preview-text > div[data-line-match] { background: var(--dsw-alias-interactive-bg-active); }\n.dsh-st .dsh-st-preview-text span { padding-inline: 6px; text-align: right; min-width: 3.5em; color: var(--dsw-alias-label-secondary); user-select: none; }\n.dsh-st .dsh-st-preview-text code { white-space: pre; padding-inline: 6px; color: var(--dsw-alias-label-primary); }\n.dsh-st .dsh-st-dock-top {\n  display: flex;\n  flex: 0 0 auto;\n  align-items: center;\n  justify-content: space-between;\n  gap: 6px;\n  padding: 4px 8px 4px 12px;\n  font-size: 13px;\n  border-block-end: 1px solid var(--dsw-alias-border-l1);\n}\n@container dsh-st-tile (max-width: 560px) {\n  /* A drawer overlays the right edge of this pane without unmounting or\n     replacing the conversation, its drafts, or other plugins' seats. */\n  .dsh-st .dsh-st-dock {\n    position: absolute;\n    inset-block: 0;\n    inset-inline-end: 0;\n    z-index: 24;\n    width: min(86%, 360px);\n    box-shadow: -10px 0 22px color-mix(in srgb, var(--dsw-alias-label-primary) 18%, transparent);\n  }\n}\n@container dsh-st-tile (max-width: 300px) {\n  .dsh-st .dsh-st-files-toggle span { display: none; }\n}\n\n.dsh-st .dsh-st-pane-message, .dsh-st .dsh-st-empty {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 12px;\n  padding: 16px;\n  text-align: center;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 13px;\n}\n.dsh-st .dsh-st-empty h2 { color: var(--dsw-alias-label-primary); font-size: 16px; }\n.dsh-st .dsh-st-picker { box-sizing: border-box; align-self: center; width: min(100%, 760px); min-height: 0; overflow: auto; padding: 20px 16px; }\n.dsh-st .dsh-st-picker-controls { display: grid; gap: 10px; margin-block: 12px; }\n.dsh-st .dsh-st-picker-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n@media (max-width: 360px) {\n  .dsh-st .dsh-st-picker-filters { grid-template-columns: minmax(0, 1fr); }\n}\n.dsh-st .dsh-st-picker-filters > label {\n  display: grid;\n  gap: 4px;\n  min-width: 0;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 13px;\n}\n.dsh-st .dsh-st-search, .dsh-st .dsh-st-filter {\n  box-sizing: border-box;\n  width: 100%;\n  min-width: 0;\n  min-height: 36px;\n  padding: 8px 10px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  font: inherit;\n  font-size: 14px;\n  background: var(--dsw-alias-bg-layer-1);\n  color: var(--dsw-alias-label-primary);\n}\n.dsh-st .dsh-st-search::placeholder { color: var(--dsw-alias-label-secondary); }\n.dsh-st .dsh-st-list { padding: 0; margin: 0; list-style: none; }\n.dsh-st .dsh-st-row { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.dsh-st .dsh-st-choice {\n  display: grid;\n  flex: 1;\n  grid-template-columns: auto minmax(0, 1fr) auto;\n  align-items: center;\n  min-width: 0;\n  min-height: 34px;\n  gap: 10px;\n  padding: 8px 4px;\n  cursor: pointer;\n}\n.dsh-st .dsh-st-choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--dsw-alias-brand-primary); }\n.dsh-st .dsh-st-choice-text { min-width: 0; display: grid; gap: 3px; font-size: 14px; }\n.dsh-st .dsh-st-choice-text span, .dsh-st .dsh-st-choice-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-st .dsh-st-choice-text small { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.dsh-st .dsh-st-session-status {\n  padding: 2px 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n.dsh-st .dsh-st-session-status[data-status='running'] {\n  background: var(--dsw-alias-state-success-tertiary);\n  color: var(--dsw-alias-label-primary);\n}\n.dsh-st .dsh-st-session-status[data-status='waiting'] {\n  background: var(--dsw-alias-state-warn-tertiary);\n  color: var(--dsw-alias-label-primary);\n}\n.dsh-st .dsh-st-row-actions { display: flex; flex: 0 0 auto; }\n@media (max-width: 480px) {\n  .dsh-st .dsh-st-choice { grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; }\n  .dsh-st .dsh-st-choice input { grid-row: span 2; }\n  .dsh-st .dsh-st-session-status { grid-column: 2; justify-self: start; }\n}\n.dsh-st .dsh-st-warning { padding: 8px 12px; font-size: 13px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }\n.dsh-st .dsh-st-mobile-nav { display: inline-flex; flex: 0 0 auto; align-items: center; }\n.dsh-st[data-mobile='true'] .dsh-st-grid-window { overflow: hidden; scrollbar-gutter: auto; }\n.dsh-st[data-mobile='true'] .dsh-st-grid { width: 100%; height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); padding: 0; }\n.dsh-st[data-mobile='true'] .dsh-st-pane { border: 0; border-radius: 0; }\n.dsh-st[data-mobile='true'] .dsh-st-pane-head { padding-block: 0; }\n.dsh-st[data-mobile='true'] .dsh-st-btn { min-width: 40px; min-height: 40px; }\n.dsh-st[data-mobile='true'] .dsh-st-search, .dsh-st[data-mobile='true'] .dsh-st-filter { font-size: 16px; }\n.dsh-st[data-mobile='true'] .dsh-st-pane-head h2 { font-size: 14px; }\n\n.dsh-st-lineage,\n.dsh-st-lineage-middle,\n.dsh-st-lineage-segment,\n.dsh-st-lineage-workspace {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  min-width: 0;\n  white-space: nowrap;\n}\n.dsh-st-lineage { flex: 1 1 0; margin-inline-start: 4px; }\n.dsh-st-lineage-workspace {\n  flex: 0 0 auto;\n  max-width: min(22%, 120px);\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 14px;\n  overflow: hidden;\n}\n.dsh-st .dsh-st-pane-head .dsh-st-lineage-heading { margin: 0; }\n.dsh-st-lineage > .dsh-st-lineage-segment:not([aria-current]) { min-width: 22px; }\n.dsh-st-lineage > .dsh-st-lineage-segment[aria-current] {\n  flex: 1 0 41%;\n  min-width: 32px;\n}\n.dsh-st-lineage-middle {\n  flex: 0 1 auto;\n  min-width: min(29%, 48px);\n  overflow-x: auto;\n  scrollbar-width: none;\n}\n.dsh-st-lineage-middle > .dsh-st-lineage-segment { min-width: 25px; }\n.dsh-st-lineage-separator {\n  flex: none;\n  color: var(--dsw-alias-label-caption);\n  font-size: 14px;\n  line-height: 20px;\n}\n.dsh-st-lineage-root,\n.dsh-st-lineage-switcher {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  max-width: 244px;\n  min-height: 26px;\n  padding: 2px;\n  border: 0;\n  border-radius: var(--dsw-radius-sm);\n  background: transparent;\n  color: var(--dsw-alias-label-tertiary);\n  font: inherit;\n  font-size: 14px;\n  font-weight: 400;\n  line-height: 20px;\n  cursor: pointer;\n}\n.dsh-st-lineage-root { max-width: 220px; }\n.dsh-st-lineage-switcher svg { flex: none; }\n.dsh-st-lineage-middle .dsh-st-lineage-switcher { padding-inline: 0; }\n.dsh-st-lineage-segment[aria-current] .dsh-st-lineage-switcher {\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.dsh-st-lineage-title {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.dsh-st-lineage-root:focus-visible,\n.dsh-st-lineage-switcher:focus-visible,\n.dsh-st-lineage-retry:focus-visible {\n  color: var(--dsw-alias-label-primary);\n  outline: 1px solid var(--dsw-alias-brand-primary);\n  outline-offset: -1px;\n}\n@media (hover: hover) {\n  .dsh-st-lineage-root:hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n    color: var(--dsw-alias-label-primary);\n  }\n  .dsh-st-lineage-switcher:hover { color: var(--dsw-alias-label-primary); }\n}\n@media (pointer: coarse) {\n  .dsh-st-lineage-root, .dsh-st-lineage-switcher { min-height: 36px; }\n}\n.dsh-st[data-mobile='true'] .dsh-st-pane-head:has(.dsh-st-lineage) { gap: 1px; padding-inline: 4px; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage { margin-inline-start: 0; }\n.dsh-st[data-mobile='true'] :is(.dsh-st-lineage, .dsh-st-lineage-middle, .dsh-st-lineage-segment, .dsh-st-lineage-workspace) { gap: 2px; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage-workspace { max-width: min(18%, 88px); }\n.dsh-st[data-mobile='true'] .dsh-st-lineage-separator { font-size: 12px; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage > .dsh-st-lineage-segment[aria-current] { flex-basis: 49%; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage:has(> .dsh-st-lineage-workspace) > .dsh-st-lineage-segment:not([aria-current]) {\n  min-width: min(16%, 22px);\n}\n.dsh-st[data-mobile='true'] .dsh-st-lineage:has(> .dsh-st-lineage-workspace) > .dsh-st-lineage-segment[aria-current] {\n  flex: 1 1 42%;\n  min-width: clamp(32px, 32%, 44px);\n}\n.dsh-st[data-mobile='true'] .dsh-st-lineage:has(> .dsh-st-lineage-workspace) > .dsh-st-lineage-middle { min-width: min(29%, 44px); }\n.dsh-st[data-mobile='true'] .dsh-st-lineage-switcher { gap: 0; padding-inline: 1px; }\n.dsh-st .dsh-st-lineage:has(> .dsh-st-lineage-heading) > .dsh-st-lineage-workspace { max-width: min(33%, 120px); }\n@container dsh-st-tile (max-width: 320px) {\n  .dsh-st[data-mobile='true'] .dsh-st-pane-head:has(.dsh-st-lineage-workspace) .dsh-st-btn { min-width: 36px; }\n}\n\n.dsh-st-lineage-menu {\n  position: fixed;\n  z-index: 100;\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  width: min(360px, calc(100vw - 32px));\n  max-height: min(560px, calc(100dvh - 140px));\n  min-height: 0;\n  margin: 0;\n  padding: 6px;\n  overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);\n  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);\n  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);\n  box-shadow: var(--dsw-elevation-prominent);\n}\n.dsh-st-lineage-menu:focus { outline: none; }\n.dsh-st-lineage-menu-body {\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: auto;\n  scrollbar-gutter: stable;\n  --dsh-scrollbar-track-margin: 6px;\n}\n.dsh-st-lineage-node { position: relative; min-width: 0; }\n.dsh-st-lineage-item { outline: none; }\n.dsh-st-lineage-row {\n  position: relative;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  gap: 7px;\n  width: 100%;\n  min-height: 40px;\n  padding: 4px 6px 4px 9px;\n  border-radius: var(--dsw-radius-md);\n  color: inherit;\n  font-size: 12px;\n  line-height: 17px;\n  text-align: start;\n  cursor: pointer;\n}\n.dsh-st-lineage-item[aria-disabled='true'] > .dsh-st-lineage-row { opacity: .5; cursor: default; }\n.dsh-st-lineage-clickarea {\n  display: flex;\n  flex: 1 1 auto;\n  align-self: stretch;\n  align-items: flex-start;\n  gap: 7px;\n  min-width: 0;\n  margin: -4px -6px;\n  padding: 4px 6px;\n  border-radius: var(--dsw-radius-md);\n}\n.dsh-st-lineage-item:focus-visible > .dsh-st-lineage-row > .dsh-st-lineage-clickarea {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n@media (hover: hover) {\n  .dsh-st-lineage-item:not([aria-disabled='true']) > .dsh-st-lineage-row .dsh-st-lineage-clickarea:hover,\n  .dsh-st-lineage-retry:hover { background: var(--dsw-alias-interactive-bg-hover); }\n  .dsh-st-lineage-disclosure:hover { color: var(--dsw-alias-label-primary); }\n}\n.dsh-st-lineage-activity,\n.dsh-st-lineage-disclosure,\n.dsh-st-lineage-disclosure-space {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  width: 14px;\n  height: 17px;\n}\n.dsh-st-lineage-disclosure,\n.dsh-st-lineage-retry {\n  border: 0;\n  background: transparent;\n  font: inherit;\n  cursor: pointer;\n}\n.dsh-st-lineage-disclosure {\n  padding: 0;\n  color: var(--dsw-alias-label-tertiary);\n}\n.dsh-st-lineage-disclosure::after {\n  content: '';\n  position: absolute;\n  inset-block: 0;\n  inset-inline-start: 0;\n  z-index: 1;\n  width: 28px;\n}\n.dsh-st-lineage-disclosure svg { transition: transform 120ms ease; }\n.dsh-st-lineage-item[aria-expanded='true'] > .dsh-st-lineage-row .dsh-st-lineage-disclosure svg {\n  transform: rotate(90deg);\n}\n.dsh-st-lineage-content {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n.dsh-st-lineage-label { font-size: 13px; font-weight: 400; }\n.dsh-st-lineage-item[aria-current='true'] > .dsh-st-lineage-row .dsh-st-lineage-label { font-weight: 500; }\n.dsh-st-lineage-detail, .dsh-st-lineage-metrics { color: var(--dsw-alias-label-tertiary); }\n.dsh-st-lineage-metrics {\n  display: grid;\n  grid-template-rows: 17px 15px;\n  flex: none;\n  font-size: 10px;\n  line-height: 15px;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n  text-align: end;\n}\n.dsh-st-lineage-tokens { grid-row: 1; line-height: 17px; }\n.dsh-st-lineage-duration { grid-row: 2; }\n.dsh-st-lineage-check { display: grid; flex: none; width: 20px; height: 28px; place-items: center; }\n.dsh-st-lineage-children {\n  --dsh-st-branch-center: 12.5px;\n  position: relative;\n  margin-inline-start: 16px;\n  padding-inline-start: 3px;\n}\n.dsh-st-lineage-children::before,\n.dsh-st-lineage-children > .dsh-st-lineage-node::before,\n.dsh-st-lineage-children > .dsh-st-lineage-node > .dsh-st-lineage-item > .dsh-st-lineage-row::before {\n  content: '';\n  position: absolute;\n  pointer-events: none;\n}\n.dsh-st-lineage-children::before,\n.dsh-st-lineage-children > .dsh-st-lineage-node::before {\n  border-inline-start: .5px solid var(--dsw-alias-border-l3);\n}\n.dsh-st-lineage-children::before { inset-inline-start: 0; top: -23px; height: 23px; }\n.dsh-st-lineage-children > .dsh-st-lineage-node::before { inset-inline-start: -3px; inset-block: 0; }\n.dsh-st-lineage-children > .dsh-st-lineage-node:last-child::before { height: var(--dsh-st-branch-center); }\n.dsh-st-lineage-children > .dsh-st-lineage-node > .dsh-st-lineage-item > .dsh-st-lineage-row::before {\n  inset-inline-start: -3px;\n  top: calc(var(--dsh-st-branch-center) - .25px);\n  width: 12px;\n  border-block-start: .5px solid var(--dsw-alias-border-l3);\n}\n.dsh-st-lineage-children > .dsh-st-lineage-node > .dsh-st-lineage-item > .dsh-st-lineage-row:has(.dsh-st-lineage-disclosure-space)::before {\n  width: 33px;\n}\n.dsh-st-lineage-notice, .dsh-st-lineage-error {\n  padding: 8px 10px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n  line-height: 16px;\n}\n.dsh-st-lineage-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  color: var(--dsw-alias-state-error-primary);\n  overflow-wrap: anywhere;\n}\n.dsh-st-lineage-retry {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  gap: 3px;\n  padding: 3px 5px;\n  border-radius: var(--dsw-radius-sm);\n  color: inherit;\n}\n.dsh-st-switch-error {\n  position: absolute;\n  inset-inline: 8px;\n  top: 8px;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 4px 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: var(--dsw-radius-md);\n  color: var(--dsw-alias-label-primary);\n  background: var(--dsw-alias-bg-layer-1);\n  font-size: 12px;\n}\n@media (prefers-reduced-motion: reduce) {\n  .dsh-st-lineage-disclosure svg { transition: none; }\n}\n", {"en":{"title":"Tile Layout","manage":"Choose sessions","done":"Done","back":"Back to conversation","add":"Add to Tile Layout","remove":"Remove from Tile Layout","toggle":"Include in Tile Layout","open":"Open in the main conversation","drag":"Drag to reorder, or move with the arrow keys","earlier":"Move earlier","later":"Move later","prev":"Previous session","next":"Next session","search":"Search by title, project, or path","project":"Project","allProjects":"All projects","noProject":"No project","runStatus":"Run status","allRunStatuses":"All statuses","statusRunning":"Running","statusWaiting":"Awaiting input","statusIdle":"Idle","statusUnknown":"Unknown","empty":"No sessions added yet","emptyHint":"Choose sessions here, or use the tile icon in a session header.","manageHint":"Select sessions to tile. Use the move buttons to change their order.","desktopHint":"Drag to reorder; hover dividers to resize width. Scroll sideways for more sessions.","scrollStrip":"Tile Layout, scrollable horizontally","resizeWidth":"Drag to resize only the pane on the left; double-click to reset","viewTabs":"Conversation views","filesTitle":"Workspace files","filesButton":"Files","filesEmpty":"This folder is empty.","filesTruncated":"Only some files in this folder are shown.","filesClose":"Close files","filesUnavailable":"File browsing is unavailable.","filesNoWorkspace":"This session has no workspace.","filesPermission":"You don’t have access to this directory.","filesLoadError":"Could not read this directory.","filesOpenError":"Could not open this file.","filesReadError":"Could not preview as text. Try opening it in the main conversation.","filesBack":"Back to file list","filePreview":"File preview","filePreviousPage":"Previous page","fileNextPage":"Next page","openFileFull":"Open file in the main conversation sidebar","fullSidebar":"Open full sidebar","mobileHint":"Swipe left or right to switch sessions","noResults":"No matching sessions","noSessions":"No sessions available to add","loading":"Loading sessions…","loadError":"This session could not be opened.","nativeLoadError":"The full conversation page could not load. Retry, or open it in the main page from the tile toolbar.","retry":"Retry","unavailable":"This session is unavailable. You can still remove it from your tiles.","archived":"This session is archived. Unarchive it to use it here again.","migration":"Open this session in the main conversation first to migrate its history.","untitled":"Untitled session","saveError":"This browser could not save your tile settings. They may be lost on refresh.","newSession":"New conversation","workspace":"Workspace","chooseWorkspace":"Choose a workspace","createSession":"Create and add to tiles","creatingSession":"Creating…","createFailed":"Could not create a conversation. Please retry.","noWorkspace":"Add a workspace in the main sidebar first.","sessionHierarchy":"Session hierarchy","subagentSwitch":"Switch subagent: {title}","subagentAncestor":"Open {title}. Press Down Arrow to switch subagents.","subagentTree":"Subagent sessions","subagentEmpty":"No subagents","subagentLoading":"Loading subagents…","subagentLoadError":"Unable to load subagents","subagentMigration":"Open this session to migrate its history","subagentExternal":"External task","subagentRunning":"running","subagentCompleted":"completed","subagentInactive":"not running","subagentCollapse":"Collapse {label} descendants","subagentExpand":"Expand {label} descendants","subagentTokens":"{value} tok","subagentDurationSeconds":"{seconds}s","subagentDurationMinutes":"{minutes}m {seconds}s","subagentDurationHours":"{hours}h {minutes}m {seconds}s","subagentDurationDays":"{days}d","subagentDurationDaysHours":"{days}d {hours}h","subagentDurationMonths":"~{months}mo","subagentDurationMonthsDays":"~{months}mo {days}d","subagentDurationYears":"~{years}y","subagentDurationYearsMonths":"~{years}y {months}mo","subagentDurationExact":"{days}d {hours}h {minutes}m {seconds}s","subagentExactDuration":"Total active duration: {duration}","cancel":"Cancel"},"zh":{"title":"会话平铺","manage":"选择会话","done":"完成","back":"返回会话","add":"加入会话平铺","remove":"移出会话平铺","toggle":"加入会话平铺","open":"在主会话中打开","drag":"拖动排序，或使用方向键移动","earlier":"前移","later":"后移","prev":"上一个会话","next":"下一个会话","search":"搜索会话标题、项目或路径","project":"项目","allProjects":"所有项目","noProject":"未归属项目","runStatus":"运行状态","allRunStatuses":"所有状态","statusRunning":"运行中","statusWaiting":"等待操作","statusIdle":"空闲","statusUnknown":"状态未知","empty":"还没有加入会话","emptyHint":"在这里选择会话，或点击会话顶部的平铺图标。","manageHint":"勾选要平铺的会话。可用前移和后移调整顺序。","desktopHint":"拖手柄排序，悬停分隔线调宽；放不下时横向滚动","scrollStrip":"平铺会话，可横向滚动","resizeWidth":"拖动仅调整左侧会话宽度，双击恢复默认","viewTabs":"会话视图","filesTitle":"工作区文件","filesButton":"文件","filesEmpty":"此目录没有文件。","filesTruncated":"此目录只显示了部分文件。","filesClose":"关闭文件侧栏","filesUnavailable":"文件浏览不可用。","filesNoWorkspace":"此会话未绑定工作区。","filesPermission":"无权读取此目录。","filesLoadError":"无法读取此目录。","filesOpenError":"无法打开该文件。","filesReadError":"无法预览文本。可尝试在主会话中打开。","filesBack":"返回文件列表","filePreview":"文件预览","filePreviousPage":"上一页","fileNextPage":"下一页","openFileFull":"在主会话侧栏打开文件","fullSidebar":"打开完整侧栏","mobileHint":"左右滑动切换会话","noResults":"没有匹配的会话","noSessions":"没有可加入的会话","loading":"正在加载会话…","loadError":"暂时无法打开此会话。","nativeLoadError":"完整会话页面未能载入。请重试，或从窗格工具栏在主页面打开。","retry":"重试","unavailable":"此会话暂不可用，仍可从平铺列表移除。","archived":"此会话已归档，取消归档后可继续使用。","migration":"请先在主会话中完成历史迁移。","untitled":"未命名会话","saveError":"浏览器无法保存平铺设置，刷新后可能丢失。","newSession":"新建会话","workspace":"工作区","chooseWorkspace":"选择工作区","createSession":"创建并加入平铺","creatingSession":"正在创建…","createFailed":"无法创建会话，请重试。","noWorkspace":"请先在主侧栏添加工作区。","sessionHierarchy":"会话层级","subagentSwitch":"切换子智能体：{title}","subagentAncestor":"打开 {title}。按下方向键可切换子智能体。","subagentTree":"子智能体会话","subagentEmpty":"暂无子智能体","subagentLoading":"正在加载子智能体…","subagentLoadError":"无法加载子智能体","subagentMigration":"打开此会话以迁移历史记录","subagentExternal":"外部任务","subagentRunning":"正在运行","subagentCompleted":"已完成","subagentInactive":"当前未运行","subagentCollapse":"收起 {label} 的下级子智能体","subagentExpand":"展开 {label} 的下级子智能体","subagentTokens":"{value} tok","subagentDurationSeconds":"{seconds}秒","subagentDurationMinutes":"{minutes}分{seconds}秒","subagentDurationHours":"{hours}小时{minutes}分{seconds}秒","subagentDurationDays":"{days}天","subagentDurationDaysHours":"{days}天{hours}小时","subagentDurationMonths":"约{months}个月","subagentDurationMonthsDays":"约{months}个月{days}天","subagentDurationYears":"约{years}年","subagentDurationYearsMonths":"约{years}年{months}个月","subagentDurationExact":"{days}天{hours}小时{minutes}分{seconds}秒","subagentExactDuration":"总活跃耗时：{duration}","cancel":"取消"}},
+    return createTilePlugin(require('react'), ".dsh-st {\n  box-sizing: border-box;\n  display: flex;\n  flex: 1 1 0;\n  overflow: hidden;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n  padding-top: var(--dsh-frame-top-clearance, 0px);\n  /* The host frame already paints the active theme (which may be translucent\n     over a wallpaper). A second ground here would cover that effect. */\n  color: var(--dsw-alias-label-primary);\n}\n/* The mobile tile rail already reserves the shell opener's inline band.\n   Remove only this Web panel's extra 48px row, not native caption space. */\nhtml:not([data-platform]):not([data-windows-titlebar]) [data-global-panel]:has(.dsh-st[data-mobile='true']) {\n  padding-top: 0 !important;\n}\nhtml:not([data-platform]):not([data-windows-titlebar]) .dsh-st[data-mobile='true'] {\n  padding-top: 0;\n}\nhtml:not([data-platform]):not([data-windows-titlebar]) .dsh-st[data-mobile='true'] .dsh-st-tools {\n  flex-basis: max(48px, var(--dsh-frame-leading-clearance, 48px));\n}\n.dsh-st .dsh-st-pane-head {\n  display: flex;\n  flex: 0 0 auto;\n  align-items: center;\n  gap: 8px;\n  border-bottom: 1px solid var(--dsw-alias-border-l1);\n}\n.dsh-st .dsh-st-workspace { display: flex; flex: 1 1 0; min-width: 0; min-height: 0; overflow: hidden; }\n.dsh-st .dsh-st-tools {\n  box-sizing: border-box;\n  display: flex;\n  flex: 0 0 44px;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 4px;\n  padding: 6px 3px;\n  border-inline-end: 1px solid var(--dsw-alias-border-l1);\n}\n.dsh-st .dsh-st-tools .dsh-st-btn { min-width: 36px; min-height: 36px; padding: 0; }\n.dsh-st .dsh-st-tools .dsh-st-btn[aria-expanded='true'] {\n  color: var(--dsw-alias-brand-text);\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n.dsh-st .dsh-st-stage { display: flex; flex: 1 1 0; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }\n.dsh-st .dsh-st-picker-head { display: flex; align-items: center; gap: 12px; margin-block-end: 12px; }\n.dsh-st .dsh-st-picker-head h2 { flex: 1; margin: 0; min-width: 0; font-size: 16px; }\n.dsh-st .dsh-st-session-dialog {\n  box-sizing: border-box;\n  position: fixed;\n  inset: 0;\n  width: min(760px, calc(100vw - 32px));\n  max-height: min(88dvh, 720px);\n  margin: auto;\n  padding: 0;\n  color: var(--dsw-alias-label-primary);\n  background: var(--dsw-alias-bg-layer-1);\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 12px;\n}\n.dsh-st .dsh-st-session-dialog:not([open]) { display: none; }\n.dsh-st .dsh-st-session-dialog[open] { display: flex; flex-direction: column; }\n.dsh-st .dsh-st-session-dialog::backdrop {\n  background: color-mix(in srgb, var(--dsw-alias-bg-base) 65%, transparent);\n  backdrop-filter: blur(3px);\n}\n.dsh-st .dsh-st-session-dialog .dsh-st-picker { flex: 1 1 auto; width: 100%; }\n.dsh-st .dsh-st-session-dialog .dsh-st-picker-head {\n  position: sticky;\n  top: 0;\n  z-index: 1;\n  background: var(--dsw-alias-bg-layer-1);\n}\n@media (pointer: coarse) {\n  .dsh-st .dsh-st-tools { flex-basis: 48px; }\n  .dsh-st .dsh-st-tools .dsh-st-btn { min-width: 40px; min-height: 40px; }\n}\n.dsh-st .dsh-st-empty h2, .dsh-st .dsh-st-muted { margin: 0; }\n.dsh-st .dsh-st-muted { color: var(--dsw-alias-label-secondary); font-size: 13px; }\n.dsh-st .dsh-st-btn {\n  display: inline-flex;\n  flex: 0 0 auto;\n  align-items: center;\n  justify-content: center;\n  gap: 7px;\n  min-width: 30px;\n  min-height: 30px;\n  padding: 0 6px;\n  border: 1px solid transparent;\n  border-radius: 7px;\n  background: transparent;\n  color: var(--dsw-alias-label-secondary);\n  white-space: nowrap;\n  font: inherit;\n  font-size: 13px;\n  cursor: pointer;\n}\n.dsh-st .dsh-st-btn.dsh-st-secondary {\n  padding-inline: 10px;\n  color: var(--dsw-alias-label-primary);\n  border-color: var(--dsw-alias-border-l2);\n  background: var(--dsw-alias-bg-layer-1);\n}\n.dsh-st .dsh-st-btn:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }\n.dsh-st .dsh-st-btn:disabled { opacity: .42; cursor: default; }\n.dsh-st .dsh-st-btn:focus-visible, .dsh-st .dsh-st-search:focus-visible,\n.dsh-st .dsh-st-filter:focus-visible, .dsh-st .dsh-st-choice input:focus-visible {\n  outline: 2px solid var(--dsw-alias-brand-primary);\n  outline-offset: 2px;\n}\n.dsh-st .dsh-st-btn.dsh-st-grip { cursor: grab; touch-action: none; }\n.dsh-st .dsh-st-btn.dsh-st-grip:active { cursor: grabbing; }\n.dsh-st .dsh-st-btn svg { flex-shrink: 0; pointer-events: none; }\n.dsh-st .dsh-st-grid-window {\n  flex: 1 1 0;\n  min-width: 0;\n  min-height: 0;\n  overflow-x: auto;\n  overflow-y: hidden;\n  overscroll-behavior: contain;\n}\n.dsh-st .dsh-st-grid-window[hidden] { display: none; }\n.dsh-st .dsh-st-grid {\n  box-sizing: border-box;\n  display: grid;\n  grid-template-columns: minmax(0, 1fr);\n  grid-template-rows: minmax(0, 1fr);\n  grid-auto-rows: minmax(0, 1fr);\n  align-content: stretch;\n  min-width: 100%;\n  width: max-content;\n  min-height: 0;\n  height: 100%;\n  padding: 12px;\n}\n.dsh-st .dsh-st-splitter {\n  display: grid;\n  place-items: center;\n  touch-action: none;\n  user-select: none;\n  outline: none;\n}\n.dsh-st .dsh-st-splitter[data-axis='x'] { cursor: col-resize; }\n.dsh-st .dsh-st-splitter[data-axis='y'] { cursor: row-resize; }\n.dsh-st .dsh-st-splitter span {\n  border-radius: 4px;\n  background: var(--dsw-alias-border-l2);\n  opacity: 0;\n  transition: opacity 120ms ease;\n}\n.dsh-st .dsh-st-splitter[data-axis='x'] span { width: 3px; height: min(50%, 44px); }\n.dsh-st .dsh-st-splitter[data-axis='y'] span { width: min(50%, 44px); height: 3px; }\n.dsh-st .dsh-st-splitter:hover span, .dsh-st .dsh-st-splitter:focus-visible span, .dsh-st .dsh-st-splitter[data-resizing] span {\n  opacity: 1;\n  background: var(--dsw-alias-brand-primary);\n}\n.dsh-st .dsh-st-splitter:focus-visible { outline: 1px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }\n.dsh-st .dsh-st-pane {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n  overflow: hidden;\n  isolation: isolate;\n  container: dsh-st-tile / inline-size;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 12px;\n  /* All tiles expose the same outer wallpaper/filter rather than painting\n     an independent canvas or an extra ground tint in each card. */\n  background: transparent;\n}\n.dsh-st .dsh-st-pane[hidden] { display: none; }\n.dsh-st .dsh-st-pane[data-dragging] { opacity: .62; }\n.dsh-st .dsh-st-pane[data-drop] { border-color: var(--dsw-alias-brand-primary); outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }\n.dsh-st .dsh-st-pane-head { padding: 0 6px; gap: 4px; min-height: 26px; touch-action: pan-y pinch-zoom; }\n.dsh-st .dsh-st-pane-head .dsh-st-btn { min-width: 24px; min-height: 24px; padding-inline: 4px; }\n.dsh-st .dsh-st-pane-head h2 {\n  flex: 1 1 0;\n  min-width: 0;\n  margin: 0 0 0 4px;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n  font-size: 13px;\n  font-weight: 600;\n}\n@media (pointer: coarse) {\n  .dsh-st .dsh-st-pane-head .dsh-st-btn { min-width: 36px; min-height: 36px; }\n}\n@media (prefers-reduced-motion: reduce) {\n  .dsh-st .dsh-st-splitter span { transition: none; }\n}\n.dsh-st .dsh-st-pane-body,\n.dsh-st .dsh-st-native,\n.dsh-st .dsh-st-native-chat {\n  display: flex;\n  flex: 1 1 0;\n  flex-direction: column;\n  min-width: 0;\n  min-height: 0;\n}\n.dsh-st .dsh-st-native {\n  position: relative;\n  --dsh-frame-leading-clearance: 0px;\n  --dsh-st-rightbar-width: min(42%, 420px);\n}\n.dsh-st .dsh-st-native[data-phase='hero'] { isolation: isolate; }\n.dsh-st .dsh-st-native-chat { position: relative; overflow: hidden; }\n.dsh-st .dsh-st-native[data-rightbar-track] .dsh-st-native-chat {\n  margin-inline-end: var(--dsh-st-rightbar-width);\n}\n.dsh-st .dsh-st-native-header { flex: none; min-width: 0; }\n.dsh-st .dsh-st-native-header header { padding-inline: 12px; -webkit-app-region: no-drag; }\n.dsh-st .dsh-st-native-header :has(> [data-conversation-header-corner]) { min-width: 0; }\n/* The host corner uses a -16px margin with 28px of header padding. */\n.dsh-st .dsh-st-native-header [data-conversation-header-corner] { margin-right: -8px; }\n.dsh-st .dsh-st-native-header [data-conversation-header-leading],\n.dsh-st .dsh-st-native-header [data-slot='conversation.session.header'] > div > div > nav,\n.dsh-st .dsh-st-native-header .dsh-st-toggle,\n.dsh-st .dsh-st-native:not([data-native-rightbar]) [data-sidebar-right-expand] { display: none; }\n.dsh-st .dsh-st-native-header [data-sidebar-right-expand] { -webkit-app-region: no-drag; }\n.dsh-st .dsh-st-fallback-header {\n  display: flex;\n  align-items: center;\n  gap: 8px;\n  min-height: 36px;\n  padding: 4px 8px;\n  border-block-end: 1px solid var(--dsw-alias-border-l1);\n}\n.dsh-st .dsh-st-fallback-header strong {\n  flex: 1;\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n  white-space: nowrap;\n}\n\n.dsh-st .dsh-st-native-chat [data-conversation-content] {\n  --dsh-chat-content-width: min(calc(100% - 32px), 920px);\n  --dsh-composer-card-max-width: min(calc(100% - 16px), 952px);\n  --dsh-composer-side-clearance: 8px;\n  overflow: hidden;\n}\n.dsh-st .dsh-st-native[data-phase='hero'] [data-conversation-scroll] { justify-content: center; }\n.dsh-st .dsh-st-native[data-phase='settling'] [data-composer-seat] { visibility: hidden; }\n.dsh-st .dsh-st-native[data-phase='active'] [data-composer-seat] {\n  position: sticky;\n  bottom: 0;\n  margin-top: auto;\n  z-index: 9;\n  will-change: transform;\n  overflow-anchor: none;\n  background: linear-gradient(180deg, transparent, var(--dsw-alias-bg-base) 36px);\n}\n.dsh-st .dsh-st-native[data-phase='active'] [data-conversation-scroll] > [data-slot='conversation.session'] > div {\n  flex: 1 0 auto;\n  min-height: auto;\n}\n.dsh-st .dsh-st-rightbar {\n  position: absolute;\n  inset-block: 0;\n  inset-inline-end: 0;\n  width: var(--dsh-st-rightbar-width);\n  z-index: 12;\n  pointer-events: none;\n}\n.dsh-st .dsh-st-rightbar:has([data-sidebar-right-panel='fullscreen']) { width: 100%; }\n.dsh-st .dsh-st-rightbar [data-sidebar-right-panel] {\n  width: 100% !important;\n  max-width: 100%;\n  --dsh-sidebar-width: 100% !important;\n}\n.dsh-st .dsh-st-rightbar [data-sidebar-right-open] [data-dockkit-host='dock'] {\n  background: var(--dsw-alias-bg-layer-1);\n}\n.dsh-st .dsh-st-rightbar [data-dockkit-host] { --dsh-dockkit-strip-inline-start: 8px; }\n\n@container dsh-st-tile (max-width: 767px) {\n  .dsh-st .dsh-st-native-header header { padding-inline: 8px; }\n  .dsh-st .dsh-st-native-header [data-conversation-header-corner] { margin-right: 0; }\n  .dsh-st .dsh-st-native-header [data-conversation-tabs] { gap: 18px; }\n  .dsh-st .dsh-st-native-header [data-conversation-tabs] > [role='tab'] { --dsh-tab-hit-inline: 8px; }\n  .dsh-st .dsh-st-native-header :has(> [data-conversation-tabs]) { padding-inline-start: 0; }\n}\n@container dsh-st-tile (max-width: 460px) {\n  .dsh-st .dsh-st-native-header [data-conversation-tabs] { gap: 12px; }\n  .dsh-st .dsh-st-native-chat [data-conversation-content] { --dsh-composer-side-clearance: 4px; }\n  .dsh-st .dsh-st-pane-head .dsh-st-lineage-workspace { max-width: 24%; }\n}\n\n.dsh-st .dsh-st-pane-message, .dsh-st .dsh-st-empty {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  align-items: center;\n  justify-content: center;\n  gap: 12px;\n  padding: 16px;\n  text-align: center;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 13px;\n}\n.dsh-st .dsh-st-empty h2 { color: var(--dsw-alias-label-primary); font-size: 16px; }\n.dsh-st .dsh-st-picker { box-sizing: border-box; align-self: center; width: min(100%, 760px); min-height: 0; overflow: auto; padding: 20px 16px; }\n.dsh-st .dsh-st-picker-controls { display: grid; gap: 10px; margin-block: 12px; }\n.dsh-st .dsh-st-picker-filters { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }\n@media (max-width: 360px) {\n  .dsh-st .dsh-st-picker-filters { grid-template-columns: minmax(0, 1fr); }\n}\n.dsh-st .dsh-st-picker-filters > label {\n  display: grid;\n  gap: 4px;\n  min-width: 0;\n  color: var(--dsw-alias-label-secondary);\n  font-size: 13px;\n}\n.dsh-st .dsh-st-search, .dsh-st .dsh-st-filter {\n  box-sizing: border-box;\n  width: 100%;\n  min-width: 0;\n  min-height: 36px;\n  padding: 8px 10px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: 8px;\n  font: inherit;\n  font-size: 14px;\n  background: var(--dsw-alias-bg-layer-1);\n  color: var(--dsw-alias-label-primary);\n}\n.dsh-st .dsh-st-search::placeholder { color: var(--dsw-alias-label-secondary); }\n.dsh-st .dsh-st-list { padding: 0; margin: 0; list-style: none; }\n.dsh-st .dsh-st-row { display: flex; align-items: center; gap: 4px; border-bottom: 1px solid var(--dsw-alias-border-l1); }\n.dsh-st .dsh-st-choice {\n  display: grid;\n  flex: 1;\n  grid-template-columns: auto minmax(0, 1fr) auto;\n  align-items: center;\n  min-width: 0;\n  min-height: 34px;\n  gap: 10px;\n  padding: 8px 4px;\n  cursor: pointer;\n}\n.dsh-st .dsh-st-choice input { width: 16px; height: 16px; margin: 0; accent-color: var(--dsw-alias-brand-primary); }\n.dsh-st .dsh-st-choice-text { min-width: 0; display: grid; gap: 3px; font-size: 14px; }\n.dsh-st .dsh-st-choice-text span, .dsh-st .dsh-st-choice-text small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n.dsh-st .dsh-st-choice-text small { color: var(--dsw-alias-label-secondary); font-size: 12px; }\n.dsh-st .dsh-st-session-status {\n  padding: 2px 6px;\n  border-radius: 6px;\n  background: var(--dsw-alias-bg-layer-2);\n  color: var(--dsw-alias-label-secondary);\n  font-size: 12px;\n  overflow-wrap: anywhere;\n}\n.dsh-st .dsh-st-session-status[data-status='running'] {\n  background: var(--dsw-alias-state-success-tertiary);\n  color: var(--dsw-alias-label-primary);\n}\n.dsh-st .dsh-st-session-status[data-status='waiting'] {\n  background: var(--dsw-alias-state-warn-tertiary);\n  color: var(--dsw-alias-label-primary);\n}\n.dsh-st .dsh-st-row-actions { display: flex; flex: 0 0 auto; }\n@media (max-width: 480px) {\n  .dsh-st .dsh-st-choice { grid-template-columns: auto minmax(0, 1fr); gap: 4px 10px; }\n  .dsh-st .dsh-st-choice input { grid-row: span 2; }\n  .dsh-st .dsh-st-session-status { grid-column: 2; justify-self: start; }\n}\n.dsh-st .dsh-st-warning { padding: 8px 12px; font-size: 13px; color: var(--dsw-alias-label-primary); background: var(--dsw-alias-bg-layer-2); }\n.dsh-st .dsh-st-mobile-nav { display: inline-flex; flex: 0 0 auto; align-items: center; }\n.dsh-st[data-mobile='true'] .dsh-st-grid-window { overflow: hidden; scrollbar-gutter: auto; }\n.dsh-st[data-mobile='true'] .dsh-st-grid { width: 100%; height: 100%; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); padding: 0; }\n.dsh-st[data-mobile='true'] .dsh-st-pane { border: 0; border-radius: 0; }\n.dsh-st[data-mobile='true'] .dsh-st-pane-head { padding-block: 0; }\n.dsh-st[data-mobile='true'] .dsh-st-btn { min-width: 40px; min-height: 40px; }\n.dsh-st[data-mobile='true'] .dsh-st-search, .dsh-st[data-mobile='true'] .dsh-st-filter { font-size: 16px; }\n.dsh-st[data-mobile='true'] .dsh-st-pane-head h2 { font-size: 14px; }\n\n.dsh-st-lineage,\n.dsh-st-lineage-middle,\n.dsh-st-lineage-segment,\n.dsh-st-lineage-workspace {\n  display: flex;\n  align-items: center;\n  gap: 4px;\n  min-width: 0;\n  white-space: nowrap;\n}\n.dsh-st-lineage { flex: 1 1 0; margin-inline-start: 4px; }\n.dsh-st-lineage-workspace {\n  flex: 0 0 auto;\n  max-width: min(22%, 120px);\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 14px;\n  overflow: hidden;\n}\n.dsh-st .dsh-st-pane-head .dsh-st-lineage-heading { margin: 0; }\n.dsh-st-lineage > .dsh-st-lineage-segment:not([aria-current]) { min-width: 22px; }\n.dsh-st-lineage > .dsh-st-lineage-segment[aria-current] {\n  flex: 1 0 41%;\n  min-width: 32px;\n}\n.dsh-st-lineage-middle {\n  flex: 0 1 auto;\n  min-width: min(29%, 48px);\n  overflow-x: auto;\n  scrollbar-width: none;\n}\n.dsh-st-lineage-middle > .dsh-st-lineage-segment { min-width: 25px; }\n.dsh-st-lineage-separator {\n  flex: none;\n  color: var(--dsw-alias-label-caption);\n  font-size: 14px;\n  line-height: 20px;\n}\n.dsh-st-lineage-root,\n.dsh-st-lineage-switcher {\n  display: inline-flex;\n  align-items: center;\n  gap: 2px;\n  min-width: 0;\n  max-width: 244px;\n  min-height: 26px;\n  padding: 2px;\n  border: 0;\n  border-radius: var(--dsw-radius-sm);\n  background: transparent;\n  color: var(--dsw-alias-label-tertiary);\n  font: inherit;\n  font-size: 14px;\n  font-weight: 400;\n  line-height: 20px;\n  cursor: pointer;\n}\n.dsh-st-lineage-root { max-width: 220px; }\n.dsh-st-lineage-switcher svg { flex: none; }\n.dsh-st-lineage-middle .dsh-st-lineage-switcher { padding-inline: 0; }\n.dsh-st-lineage-segment[aria-current] .dsh-st-lineage-switcher {\n  color: var(--dsw-alias-label-primary);\n  font-weight: 500;\n}\n.dsh-st-lineage-title {\n  min-width: 0;\n  overflow: hidden;\n  text-overflow: ellipsis;\n}\n.dsh-st-lineage-root:focus-visible,\n.dsh-st-lineage-switcher:focus-visible,\n.dsh-st-lineage-retry:focus-visible {\n  color: var(--dsw-alias-label-primary);\n  outline: 1px solid var(--dsw-alias-brand-primary);\n  outline-offset: -1px;\n}\n@media (hover: hover) {\n  .dsh-st-lineage-root:hover {\n    background: var(--dsw-alias-interactive-bg-hover);\n    color: var(--dsw-alias-label-primary);\n  }\n  .dsh-st-lineage-switcher:hover { color: var(--dsw-alias-label-primary); }\n}\n@media (pointer: coarse) {\n  .dsh-st-lineage-root, .dsh-st-lineage-switcher { min-height: 36px; }\n}\n.dsh-st[data-mobile='true'] .dsh-st-pane-head:has(.dsh-st-lineage) { gap: 1px; padding-inline: 4px; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage { margin-inline-start: 0; }\n.dsh-st[data-mobile='true'] :is(.dsh-st-lineage, .dsh-st-lineage-middle, .dsh-st-lineage-segment, .dsh-st-lineage-workspace) { gap: 2px; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage-workspace { max-width: min(18%, 88px); }\n.dsh-st[data-mobile='true'] .dsh-st-lineage-separator { font-size: 12px; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage > .dsh-st-lineage-segment[aria-current] { flex-basis: 49%; }\n.dsh-st[data-mobile='true'] .dsh-st-lineage:has(> .dsh-st-lineage-workspace) > .dsh-st-lineage-segment:not([aria-current]) {\n  min-width: min(16%, 22px);\n}\n.dsh-st[data-mobile='true'] .dsh-st-lineage:has(> .dsh-st-lineage-workspace) > .dsh-st-lineage-segment[aria-current] {\n  flex: 1 1 42%;\n  min-width: clamp(32px, 32%, 44px);\n}\n.dsh-st[data-mobile='true'] .dsh-st-lineage:has(> .dsh-st-lineage-workspace) > .dsh-st-lineage-middle { min-width: min(29%, 44px); }\n.dsh-st[data-mobile='true'] .dsh-st-lineage-switcher { gap: 0; padding-inline: 1px; }\n.dsh-st .dsh-st-lineage:has(> .dsh-st-lineage-heading) > .dsh-st-lineage-workspace { max-width: min(33%, 120px); }\n@container dsh-st-tile (max-width: 320px) {\n  .dsh-st[data-mobile='true'] .dsh-st-pane-head:has(.dsh-st-lineage-workspace) .dsh-st-btn { min-width: 36px; }\n}\n\n.dsh-st-lineage-menu {\n  position: fixed;\n  z-index: 100;\n  box-sizing: border-box;\n  display: flex;\n  flex-direction: column;\n  width: min(360px, calc(100vw - 32px));\n  max-height: min(560px, calc(100dvh - 140px));\n  min-height: 0;\n  margin: 0;\n  padding: 6px;\n  overflow: hidden;\n  color: var(--dsw-alias-label-primary);\n  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);\n  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);\n  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);\n  box-shadow: var(--dsw-elevation-prominent);\n}\n.dsh-st-lineage-menu:focus { outline: none; }\n.dsh-st-lineage-menu-body {\n  flex: 1 1 auto;\n  min-height: 0;\n  overflow: auto;\n  scrollbar-gutter: stable;\n  --dsh-scrollbar-track-margin: 6px;\n}\n.dsh-st-lineage-node { position: relative; min-width: 0; }\n.dsh-st-lineage-item { outline: none; }\n.dsh-st-lineage-row {\n  position: relative;\n  box-sizing: border-box;\n  display: flex;\n  align-items: flex-start;\n  gap: 7px;\n  width: 100%;\n  min-height: 40px;\n  padding: 4px 6px 4px 9px;\n  border-radius: var(--dsw-radius-md);\n  color: inherit;\n  font-size: 12px;\n  line-height: 17px;\n  text-align: start;\n  cursor: pointer;\n}\n.dsh-st-lineage-item[aria-disabled='true'] > .dsh-st-lineage-row { opacity: .5; cursor: default; }\n.dsh-st-lineage-clickarea {\n  display: flex;\n  flex: 1 1 auto;\n  align-self: stretch;\n  align-items: flex-start;\n  gap: 7px;\n  min-width: 0;\n  margin: -4px -6px;\n  padding: 4px 6px;\n  border-radius: var(--dsw-radius-md);\n}\n.dsh-st-lineage-item:focus-visible > .dsh-st-lineage-row > .dsh-st-lineage-clickarea {\n  background: var(--dsw-alias-interactive-bg-hover);\n}\n@media (hover: hover) {\n  .dsh-st-lineage-item:not([aria-disabled='true']) > .dsh-st-lineage-row .dsh-st-lineage-clickarea:hover,\n  .dsh-st-lineage-retry:hover { background: var(--dsw-alias-interactive-bg-hover); }\n  .dsh-st-lineage-disclosure:hover { color: var(--dsw-alias-label-primary); }\n}\n.dsh-st-lineage-activity,\n.dsh-st-lineage-disclosure,\n.dsh-st-lineage-disclosure-space {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  justify-content: center;\n  width: 14px;\n  height: 17px;\n}\n.dsh-st-lineage-disclosure,\n.dsh-st-lineage-retry {\n  border: 0;\n  background: transparent;\n  font: inherit;\n  cursor: pointer;\n}\n.dsh-st-lineage-disclosure {\n  padding: 0;\n  color: var(--dsw-alias-label-tertiary);\n}\n.dsh-st-lineage-disclosure::after {\n  content: '';\n  position: absolute;\n  inset-block: 0;\n  inset-inline-start: 0;\n  z-index: 1;\n  width: 28px;\n}\n.dsh-st-lineage-disclosure svg { transition: transform 120ms ease; }\n.dsh-st-lineage-item[aria-expanded='true'] > .dsh-st-lineage-row .dsh-st-lineage-disclosure svg {\n  transform: rotate(90deg);\n}\n.dsh-st-lineage-content {\n  display: flex;\n  flex: 1 1 auto;\n  flex-direction: column;\n  min-width: 0;\n  overflow-wrap: anywhere;\n}\n.dsh-st-lineage-label { font-size: 13px; font-weight: 400; }\n.dsh-st-lineage-item[aria-current='true'] > .dsh-st-lineage-row .dsh-st-lineage-label { font-weight: 500; }\n.dsh-st-lineage-detail, .dsh-st-lineage-metrics { color: var(--dsw-alias-label-tertiary); }\n.dsh-st-lineage-metrics {\n  display: grid;\n  grid-template-rows: 17px 15px;\n  flex: none;\n  font-size: 10px;\n  line-height: 15px;\n  font-variant-numeric: tabular-nums;\n  white-space: nowrap;\n  text-align: end;\n}\n.dsh-st-lineage-tokens { grid-row: 1; line-height: 17px; }\n.dsh-st-lineage-duration { grid-row: 2; }\n.dsh-st-lineage-check { display: grid; flex: none; width: 20px; height: 28px; place-items: center; }\n.dsh-st-lineage-children {\n  --dsh-st-branch-center: 12.5px;\n  position: relative;\n  margin-inline-start: 16px;\n  padding-inline-start: 3px;\n}\n.dsh-st-lineage-children::before,\n.dsh-st-lineage-children > .dsh-st-lineage-node::before,\n.dsh-st-lineage-children > .dsh-st-lineage-node > .dsh-st-lineage-item > .dsh-st-lineage-row::before {\n  content: '';\n  position: absolute;\n  pointer-events: none;\n}\n.dsh-st-lineage-children::before,\n.dsh-st-lineage-children > .dsh-st-lineage-node::before {\n  border-inline-start: .5px solid var(--dsw-alias-border-l3);\n}\n.dsh-st-lineage-children::before { inset-inline-start: 0; top: -23px; height: 23px; }\n.dsh-st-lineage-children > .dsh-st-lineage-node::before { inset-inline-start: -3px; inset-block: 0; }\n.dsh-st-lineage-children > .dsh-st-lineage-node:last-child::before { height: var(--dsh-st-branch-center); }\n.dsh-st-lineage-children > .dsh-st-lineage-node > .dsh-st-lineage-item > .dsh-st-lineage-row::before {\n  inset-inline-start: -3px;\n  top: calc(var(--dsh-st-branch-center) - .25px);\n  width: 12px;\n  border-block-start: .5px solid var(--dsw-alias-border-l3);\n}\n.dsh-st-lineage-children > .dsh-st-lineage-node > .dsh-st-lineage-item > .dsh-st-lineage-row:has(.dsh-st-lineage-disclosure-space)::before {\n  width: 33px;\n}\n.dsh-st-lineage-notice, .dsh-st-lineage-error {\n  padding: 8px 10px;\n  color: var(--dsw-alias-label-tertiary);\n  font-size: 11px;\n  line-height: 16px;\n}\n.dsh-st-lineage-error {\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 10px;\n  color: var(--dsw-alias-state-error-primary);\n  overflow-wrap: anywhere;\n}\n.dsh-st-lineage-retry {\n  display: inline-flex;\n  flex: none;\n  align-items: center;\n  gap: 3px;\n  padding: 3px 5px;\n  border-radius: var(--dsw-radius-sm);\n  color: inherit;\n}\n.dsh-st-switch-error {\n  position: absolute;\n  inset-inline: 8px;\n  top: 8px;\n  display: flex;\n  align-items: center;\n  justify-content: space-between;\n  gap: 8px;\n  padding: 4px 8px;\n  border: 1px solid var(--dsw-alias-border-l2);\n  border-radius: var(--dsw-radius-md);\n  color: var(--dsw-alias-label-primary);\n  background: var(--dsw-alias-bg-layer-1);\n  font-size: 12px;\n}\n@media (prefers-reduced-motion: reduce) {\n  .dsh-st-lineage-disclosure svg { transition: none; }\n}\n", {"en":{"title":"Tile Layout","manage":"Choose sessions","done":"Done","back":"Back to conversation","add":"Add to Tile Layout","remove":"Remove from Tile Layout","toggle":"Include in Tile Layout","open":"Open in the main conversation","drag":"Drag to reorder, or move with the arrow keys","earlier":"Move earlier","later":"Move later","prev":"Previous session","next":"Next session","search":"Search by title, project, or path","project":"Project","allProjects":"All projects","noProject":"No project","runStatus":"Run status","allRunStatuses":"All statuses","statusRunning":"Running","statusWaiting":"Awaiting input","statusIdle":"Idle","statusUnknown":"Unknown","empty":"No sessions added yet","emptyHint":"Choose sessions here, or use the tile icon in a session header.","manageHint":"Select sessions to tile. Use the move buttons to change their order.","desktopHint":"Drag to reorder; hover dividers to resize width. Scroll sideways for more sessions.","scrollStrip":"Tile Layout, scrollable horizontally","resizeWidth":"Drag to resize only the pane on the left; double-click to reset","viewTabs":"Conversation views","filesTitle":"Workspace files","filesButton":"Files","filesEmpty":"This folder is empty.","filesTruncated":"Only some files in this folder are shown.","filesClose":"Close files","filesUnavailable":"File browsing is unavailable.","filesNoWorkspace":"This session has no workspace.","filesPermission":"You don’t have access to this directory.","filesLoadError":"Could not read this directory.","filesOpenError":"Could not open this file.","filesReadError":"Could not preview as text. Try opening it in the main conversation.","filesBack":"Back to file list","filePreview":"File preview","filePreviousPage":"Previous page","fileNextPage":"Next page","openFileFull":"Open file in the main conversation sidebar","fullSidebar":"Open full sidebar","mobileHint":"Swipe left or right to switch sessions","noResults":"No matching sessions","noSessions":"No sessions available to add","loading":"Loading sessions…","loadError":"This session could not be opened.","nativeLoadError":"Could not load this conversation. Retry, or open it in the main conversation from the tile toolbar.","openRightbar":"Open this conversation’s right sidebar","rightbarUnavailable":"This conversation’s right sidebar is unavailable","retry":"Retry","unavailable":"This session is unavailable. You can still remove it from your tiles.","archived":"This session is archived. Unarchive it to use it here again.","migration":"Open this session in the main conversation first to migrate its history.","untitled":"Untitled session","saveError":"This browser could not save your tile settings. They may be lost on refresh.","newSession":"New conversation","workspace":"Workspace","chooseWorkspace":"Choose a workspace","createSession":"Create and add to tiles","creatingSession":"Creating…","createFailed":"Could not create a conversation. Please retry.","noWorkspace":"Add a workspace in the main sidebar first.","sessionHierarchy":"Session hierarchy","subagentSwitch":"Switch subagent: {title}","subagentAncestor":"Open {title}. Press Down Arrow to switch subagents.","subagentTree":"Subagent sessions","subagentEmpty":"No subagents","subagentLoading":"Loading subagents…","subagentLoadError":"Unable to load subagents","subagentMigration":"Open this session to migrate its history","subagentExternal":"External task","subagentRunning":"running","subagentCompleted":"completed","subagentInactive":"not running","subagentCollapse":"Collapse {label} descendants","subagentExpand":"Expand {label} descendants","subagentTokens":"{value} tok","subagentDurationSeconds":"{seconds}s","subagentDurationMinutes":"{minutes}m {seconds}s","subagentDurationHours":"{hours}h {minutes}m {seconds}s","subagentDurationDays":"{days}d","subagentDurationDaysHours":"{days}d {hours}h","subagentDurationMonths":"~{months}mo","subagentDurationMonthsDays":"~{months}mo {days}d","subagentDurationYears":"~{years}y","subagentDurationYearsMonths":"~{years}y {months}mo","subagentDurationExact":"{days}d {hours}h {minutes}m {seconds}s","subagentExactDuration":"Total active duration: {duration}","cancel":"Cancel"},"zh":{"title":"会话平铺","manage":"选择会话","done":"完成","back":"返回会话","add":"加入会话平铺","remove":"移出会话平铺","toggle":"加入会话平铺","open":"在主会话中打开","drag":"拖动排序，或使用方向键移动","earlier":"前移","later":"后移","prev":"上一个会话","next":"下一个会话","search":"搜索会话标题、项目或路径","project":"项目","allProjects":"所有项目","noProject":"未归属项目","runStatus":"运行状态","allRunStatuses":"所有状态","statusRunning":"运行中","statusWaiting":"等待操作","statusIdle":"空闲","statusUnknown":"状态未知","empty":"还没有加入会话","emptyHint":"在这里选择会话，或点击会话顶部的平铺图标。","manageHint":"勾选要平铺的会话。可用前移和后移调整顺序。","desktopHint":"拖手柄排序，悬停分隔线调宽；放不下时横向滚动","scrollStrip":"平铺会话，可横向滚动","resizeWidth":"拖动仅调整左侧会话宽度，双击恢复默认","viewTabs":"会话视图","filesTitle":"工作区文件","filesButton":"文件","filesEmpty":"此目录没有文件。","filesTruncated":"此目录只显示了部分文件。","filesClose":"关闭文件侧栏","filesUnavailable":"文件浏览不可用。","filesNoWorkspace":"此会话未绑定工作区。","filesPermission":"无权读取此目录。","filesLoadError":"无法读取此目录。","filesOpenError":"无法打开该文件。","filesReadError":"无法预览文本。可尝试在主会话中打开。","filesBack":"返回文件列表","filePreview":"文件预览","filePreviousPage":"上一页","fileNextPage":"下一页","openFileFull":"在主会话侧栏打开文件","fullSidebar":"打开完整侧栏","mobileHint":"左右滑动切换会话","noResults":"没有匹配的会话","noSessions":"没有可加入的会话","loading":"正在加载会话…","loadError":"暂时无法打开此会话。","nativeLoadError":"未能载入此会话。请重试，或从卡片工具栏在主视图打开。","openRightbar":"打开此会话的右侧栏","rightbarUnavailable":"此会话的右侧栏不可用","retry":"重试","unavailable":"此会话暂不可用，仍可从平铺列表移除。","archived":"此会话已归档，取消归档后可继续使用。","migration":"请先在主会话中完成历史迁移。","untitled":"未命名会话","saveError":"浏览器无法保存平铺设置，刷新后可能丢失。","newSession":"新建会话","workspace":"工作区","chooseWorkspace":"选择工作区","createSession":"创建并加入平铺","creatingSession":"正在创建…","createFailed":"无法创建会话，请重试。","noWorkspace":"请先在主侧栏添加工作区。","sessionHierarchy":"会话层级","subagentSwitch":"切换子智能体：{title}","subagentAncestor":"打开 {title}。按下方向键可切换子智能体。","subagentTree":"子智能体会话","subagentEmpty":"暂无子智能体","subagentLoading":"正在加载子智能体…","subagentLoadError":"无法加载子智能体","subagentMigration":"打开此会话以迁移历史记录","subagentExternal":"外部任务","subagentRunning":"正在运行","subagentCompleted":"已完成","subagentInactive":"当前未运行","subagentCollapse":"收起 {label} 的下级子智能体","subagentExpand":"展开 {label} 的下级子智能体","subagentTokens":"{value} tok","subagentDurationSeconds":"{seconds}秒","subagentDurationMinutes":"{minutes}分{seconds}秒","subagentDurationHours":"{hours}小时{minutes}分{seconds}秒","subagentDurationDays":"{days}天","subagentDurationDaysHours":"{days}天{hours}小时","subagentDurationMonths":"约{months}个月","subagentDurationMonthsDays":"约{months}个月{days}天","subagentDurationYears":"约{years}年","subagentDurationYearsMonths":"约{years}年{months}个月","subagentDurationExact":"{days}天{hours}小时{minutes}分{seconds}秒","subagentExactDuration":"总活跃耗时：{duration}","cancel":"取消"}},
       require('react-dom').createPortal, require('@deepseek-ai/dsh-client-ui-primitives'));
   },
 });

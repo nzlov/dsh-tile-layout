@@ -47,7 +47,6 @@ test('tile lineage stops at the root, self references, and longer cycles', () =>
 
 const renderTileLineage = createTileLineage({
   createElement: (type, props, ...children) => ({ type, props, children: children.flat().filter(Boolean) }),
-  useMemo: derive => derive(),
   useEffect: () => {},
 }, undefined, {});
 
@@ -58,7 +57,8 @@ function renderWorkspaceLineage(displayedId, workspaces, navigate = assert.fail)
     nested: child('nested', 'agent'),
   };
   const workspaceOf = new Map(workspaces.flatMap(workspace => workspace.sessionIds.map(id => [id, workspace])));
-  return renderTileLineage({ sessionId: 'root', displayedId, byId, workspaceOf, title: byId[displayedId]?.displayTitle, navigate, t });
+  return renderTileLineage({ sessionId: 'root', displayedId, useSessions: select => select({ byId }),
+    workspaceOf, title: byId[displayedId]?.displayTitle, navigate, t });
 }
 
 test('a root session displays its workspace and one separator before the heading without navigation affordances', () => {

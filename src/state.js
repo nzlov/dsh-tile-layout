@@ -172,8 +172,7 @@ export async function createDefaultTileSession(ctx, getOccupied = () => new Set(
   return id;
 }
 
-// sessionStorage is tab-local. Embedded native pages return before installing
-// this policy, so their normal Session navigation cannot overwrite the marker.
+// sessionStorage restores the active panel independently in each tab.
 export function rememberTilePanel(layout, getStorage, panelId) {
   let restore = false;
   try { restore = getStorage().getItem(PANEL_VIEW_KEY) === '1'; } catch { /* Memory-only navigation remains usable. */ }

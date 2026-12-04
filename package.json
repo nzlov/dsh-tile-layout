@@ -1,10 +1,10 @@
 {
   "name": "dsh-tile-layout",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "type": "module",
   "description": "Persistent tiled native DSH sessions with independent widths, mobile swiping and safe blank-session reuse.",
   "engines": {
-    "dsh": ">=0.2.2-rc.4 <0.3.0"
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
   },
   "exports": {
     ".": "./index.js",

@@ -12,7 +12,7 @@ A session-tiling panel for DSH Web. Keep several complete native conversations s
 
 ## Installation
 
-Requires DSH Web `>=0.2.2-rc.4 <0.3.0`.
+Requires DSH Web `>=0.2.2-rc.5 <0.3.0`.
 
 ### From npm
 
@@ -76,17 +76,16 @@ Open the session-tiling panel from the sidebar. The slim left rail has two verti
 
 ### Native conversations and persistence
 
-Each card embeds the real, same-origin DSH page: native conversation controls, views, menus, enabled plugins, and the full right sidebar. Files, PDF, web, terminal, and other sidebar types depend on the corresponding installed plugins. The outer card title replaces only the duplicate embedded breadcrumb; native controls remain available.
+Each card renders a native conversation in the same DSH page, including its input, views, menus, and header actions. The card title shows its workspace and session hierarchy. The card’s right sidebar mounts when opened. Files, PDF, web, terminal, and other sidebar types depend on the corresponding installed plugins.
 
 Selection, order, pixel widths, and current root-session bindings use `localStorage`. The active tiling-page marker uses tab-local `sessionStorage`: F5 restores the panel when it was active, without forcing it open after you deliberately leave. A blank that becomes a working session keeps its card identity while the saved root binding follows the actual session. Temporary subagent navigation does not replace that saved root.
 
-Cards use transparent structural layers over one shared outer background and filter. Native input, menu, and dialog surfaces retain their backgrounds for readability. Embedded navigation is isolated from the outer page's last-opened-session preference; native drafts and other settings are preserved.
+Cards use transparent structural layers over one shared outer background and filter. Native input, menu, and dialog surfaces retain their backgrounds for readability. Subagent navigation stays inside its card. The toolbar’s main-view button opens the displayed session in the main conversation.
 
 ## Limits and lifecycle
 
-- Same-origin iframes must be allowed by the DSH deployment and reverse proxy. Full native pages use more memory and connections than a chat-only view.
-- New views load lazily near the viewport. Loaded desktop views stay mounted while scrolled out of view; removing a card or leaving the panel unmounts it.
-- Switching mobile cards remounts the native page. Persisted native drafts can be restored; transient scroll positions are not guaranteed.
+- Cards load near the viewport. An idle card releases its view after 30 seconds offscreen. Running sessions, pending interactions, active right sidebars or terminals, and focused editors keep their view mounted.
+- Mobile switching follows the same policy. Reopening a sleeping card restores persisted drafts. Its transient scroll position can reset.
 - Layout preferences are browser-local, not cross-device synchronization.
 - Closing a card only removes it from the layout: it does **not** delete, archive, or stop the session. Unselected blank sessions are filtered out of the picker; filtering and reuse are **not cleanup or deletion**. Reuse does not clear drafts.
 
