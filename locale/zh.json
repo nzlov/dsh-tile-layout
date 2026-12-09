@@ -55,6 +55,8 @@
     "noResults": "没有匹配的会话",
     "noSessions": "没有可加入的会话",
     "loading": "正在加载会话…",
+    "panelLoading": "正在加载会话平铺…",
+    "panelLoadError": "无法加载会话平铺。",
     "loadError": "暂时无法打开此会话。",
     "nativeLoadError": "未能载入此会话。请重试，或从卡片工具栏在主视图打开。",
     "openRightbar": "打开此会话的右侧栏",

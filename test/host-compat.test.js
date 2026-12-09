@@ -97,13 +97,20 @@ function compatFixture({ lateRightbar = false, sessions, localStorage } = {}) {
   };
 }
 
-test('the client activates and renders native conversation content without a rightbar service', async t => {
-  const storage = { getItem: key => key === STORAGE_KEY ? '["a","b","c"]' : null, setItem() {} };
+test('the client defers and unloads the native tile view without a rightbar service', async t => {
+  const preferenceReads = [];
+  const preferences = new Map([[STORAGE_KEY, '["a","b","c"]']]);
+  const storage = {
+    getItem(key) { preferenceReads.push(key); return preferences.get(key) ?? null; },
+    setItem(key, value) { preferences.set(key, value); },
+  };
   const window = Object.assign(new EventTarget(), {
     document: new EventTarget(), localStorage: storage, sessionStorage: storage, matchMedia: () => ({ matches: false }),
   });
   let cursor = 0;
   const hooks = [];
+  let panelEffect;
+  let collectEffect = false;
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
     Component: class {},
@@ -127,14 +134,27 @@ test('the client activates and renders native conversation content without a rig
       }
       return [hooks[index].value, hooks[index].set];
     },
-    useEffect() {},
+    useEffect(effect) { if (collectEffect) panelEffect = effect; },
     useLayoutEffect() {},
     useSyncExternalStore: (_subscribe, read) => read(),
   };
-  let plugin;
-  window.__ModuleLoader__ = { load: ({ factory }) => { plugin = factory(name => name === 'react' ? React : {}); } };
-  const client = await readFile(new URL('../client.js', import.meta.url), 'utf8');
-  runInNewContext(client, { window, clearTimeout });
+  const [client, panelClient] = await Promise.all(['client.js', 'client.panel.js']
+    .map(file => readFile(new URL('../' + file, import.meta.url), 'utf8')));
+  const modules = [];
+  const requestsForChunks = [];
+  const vm = { window, clearTimeout };
+  window.__ModuleLoader__ = { load: definition => modules.push(definition) };
+  const require = name => name === 'react' ? React : {};
+  require.async = async name => {
+    requestsForChunks.push(name);
+    runInNewContext(panelClient, vm);
+    const chunk = modules.at(-1);
+    assert.equal(chunk.id, modules[0].id);
+    assert.equal(name, './' + chunk.chunk);
+    return chunk.factory(require);
+  };
+  runInNewContext(client, vm);
+  const plugin = modules[0].factory(require);
   for (const name of ['sidebarRight', 'inputTriggers', 'remote', 'remote.commands']) {
     assert.equal(plugin.inject.includes(name), false);
   }
@@ -143,8 +163,15 @@ test('the client activates and renders native conversation content without a rig
   t.after(() => { for (const dispose of disposers.reverse()) dispose(); });
   const entries = new Map([['conversation.header', { component() {} }]]);
   const requests = [];
-  plugin.apply({
+  const ctx = {
     effect: run => disposers.push(run()),
+    plugin(child) {
+      const effects = [];
+      const scope = Object.create(this);
+      scope.effect = run => effects.push(run());
+      child.apply(scope);
+      return { async dispose() { for (const stop of effects.reverse()) stop(); } };
+    },
     inject: (names, apply) => requests.push({ names: [...names], apply }),
     slots: {
       entriesOfSlot: name => entries.has(name) ? [entries.get(name)] : [],
@@ -164,10 +191,42 @@ test('the client activates and renders native conversation content without a rig
     get sidebarRight() { assert.fail('The root scope read the optional sidebarRight service'); },
     get inputTriggers() { assert.fail('The root scope read the optional inputTriggers service'); },
     get remote() { assert.fail('The root scope read the optional remote service'); },
+  };
+  plugin.apply(ctx);
+  assert.deepEqual(requestsForChunks, []);
+  assert.deepEqual(requests, []);
+  assert.ok(preferenceReads.every(key => key === 'dsh-tile-layout:active-panel:v1'));
+  assert.equal(window.__dshTileCompat__, undefined);
+  assert.equal(entries.get('main').key, 'dsh-tile-layout');
+  assert.ok(entries.has('sidebar.panellist'));
+  const header = entries.get('conversation.session.header.utilities').component({
+    sessionId: 'a', useSessions: select => select({ byId: {} }), t: key => key,
   });
+  const getToggle = () => header.type(header.props).children[1].props;
+  assert.equal(getToggle()['aria-pressed'], true);
+  getToggle().onClick();
+  assert.equal(getToggle()['aria-pressed'], false);
+  getToggle().onClick();
+  assert.equal(getToggle()['aria-pressed'], true);
+  assert.deepEqual(requestsForChunks, []);
+  assert.ok(!preferenceReads.includes('dsh-tile-layout:sizing:v1'));
+
+  collectEffect = true;
+  const pending = entries.get('main').component({ t: key => key });
+  collectEffect = false;
+  assert.equal(pending.children[0].children[0], 'panelLoading');
+  const closeBeforeLoad = panelEffect();
+  closeBeforeLoad();
+  await new Promise(setImmediate);
+  assert.equal(window.__dshTileCompat__, undefined);
+  assert.equal(entries.has('tileLayout.panel'), false);
+
+  const closePanel = panelEffect();
+  await new Promise(setImmediate);
+  assert.deepEqual(requestsForChunks, ['./client.panel.js', './client.panel.js']);
   assert.deepEqual(requests.map(({ names }) => names), [['sidebarRight'], ['inputTriggers'], ['remote', 'remote.commands']]);
   assert.equal(typeof requests[0].apply, 'function');
-  assert.equal(entries.get('main').key, 'dsh-tile-layout');
+  hooks.length = 0;
   const calls = [];
   const view = entries.get('tileLayout.session').component({
     sessionId: 'session-a', rightbarMounted: true, presentation: {},
@@ -200,7 +259,7 @@ test('the client activates and renders native conversation content without a rig
   }
   function renderPanel() {
     cursor = 0;
-    return entries.get('main').component(panelProps);
+    return entries.get('tileLayout.panel').component(panelProps);
   }
   function sameProps(actual, expected) {
     assert.deepEqual(Object.keys(actual), Object.keys(expected));
@@ -225,6 +284,9 @@ test('the client activates and renders native conversation content without a rig
   sameProps(dragged, { ...a, dragging: true });
   sameProps(dropTarget, { ...b, drop: true });
   sameProps(sibling, c);
+  closePanel();
+  assert.equal(entries.has('tileLayout.panel'), false);
+  assert.equal(window.__dshTileCompat__, undefined);
 });
 
 test('a late rightbar service restores the store and routes tabs until its scope unloads', t => {

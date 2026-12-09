@@ -84,6 +84,7 @@ dsh plugin --profile web add '/absolute/path/to/dsh-tile-layout-<version>.tgz'
 
 ## 边界与生命周期
 
+- 普通会话页加载侧栏入口和标题按钮。首次进入平铺时加载完整视图，离开时释放面板监听和原生会话适配。
 - 卡片接近视区时加载。空闲卡片离屏 30 秒后释放视图。正在运行、有待交互、右栏打开、终端活跃或正在编辑的卡片保留视图。
 - 手机切换卡片也遵循该规则。休眠卡片重新打开时可恢复已保存的草稿，临时滚动位置可能重置。
 - 布局偏好保存在当前浏览器，不跨设备同步。
@@ -91,6 +92,6 @@ dsh plugin --profile web add '/absolute/path/to/dsh-tile-layout-<version>.tgz'
 
 ## 开发
 
-修改客户端源码或语言资源后，打包前请运行 `npm run build`、`npm run check` 和 `npm test`。生成的 [client.js](<client.js>) 是可安装的浏览器入口，使用 Host 提供的 React 实例；**必须跟踪到 Git 并随安装包发布，不能将它加入忽略规则**。
+修改客户端源码或语言资源后，打包前请运行 `npm run build`、`npm run check` 和 `npm test`。生成的 [client.js](<client.js>) 是浏览器入口，通过宿主模块加载器按需加载 [client.panel.js](<client.panel.js>)。两个文件都须纳入 Git，并随 npm 包分发。
 
 [MIT 协议](<LICENSE>) · 版权所有 © 2026 nzlov。

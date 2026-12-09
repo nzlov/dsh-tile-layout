@@ -1,30 +1,7 @@
-export const STORAGE_KEY = 'dsh-tile-layout:order:v1';
+import { bindingIdValid, tileSessionId } from './storage.js';
 
-export function parseOrder(raw) {
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? [...new Set(parsed.filter(id => typeof id === 'string' && id.trim()))]
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-export function moveTo(order, id, targetId) {
-  const from = order.indexOf(id);
-  const to = order.indexOf(targetId);
-  if (from < 0 || to < 0 || from === to) return order;
-  const next = order.slice();
-  next.splice(from, 1);
-  next.splice(to, 0, id);
-  return next;
-}
-
-export function moveBy(order, id, offset) {
-  const index = order.indexOf(id);
-  return index < 0 ? order : moveTo(order, id, order[index + offset]);
-}
+export { parseOrder, parseSessionBindings, SESSION_BINDINGS_KEY, STORAGE_KEY, tileSessionId } from './storage.js';
+export { chooseSessionTile, createOrderStore, createSessionBindingStore, findSessionTile, moveBy, moveTo, PANEL_VIEW_KEY, rememberTilePanel } from './selection.js';
 
 export function swipeDirection(dx, dy) {
   return Math.abs(dx) >= 64 && Math.abs(dx) > Math.abs(dy) * 1.5 ? (dx < 0 ? 1 : -1) : 0;
@@ -32,38 +9,6 @@ export function swipeDirection(dx, dy) {
 
 export function isFileTransfer(types) {
   return Array.from(types ?? []).some(type => type === 'Files' || type === 'application/x-dsh-file');
-}
-
-export const SESSION_BINDINGS_KEY = 'dsh-tile-layout:session-bindings:v1';
-const bindingIdValid = id => typeof id === 'string' && id.trim().length > 0;
-
-export function parseSessionBindings(raw) {
-  const targets = Object.create(null);
-  try {
-    const value = JSON.parse(raw);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return targets;
-    for (const [anchor, target] of Object.entries(value)) {
-      if (bindingIdValid(anchor) && bindingIdValid(target)) targets[anchor] = target;
-    }
-  } catch { /* Unavailable storage has no redirects. */ }
-  return targets;
-}
-
-export function tileSessionId(targets, anchor) {
-  return Object.hasOwn(targets, anchor) && bindingIdValid(targets[anchor]) ? targets[anchor] : anchor;
-}
-
-export function findSessionTile(order, targets, sessionId) {
-  return order.find(anchor => tileSessionId(targets, anchor) === sessionId);
-}
-
-export function chooseSessionTile(order, targets, sessionId, freshAnchor) {
-  const existing = findSessionTile(order, targets, sessionId);
-  if (existing !== undefined) return existing;
-  const reusable = Object.keys(targets).find(anchor => !order.includes(anchor) && tileSessionId(targets, anchor) === sessionId);
-  if (reusable !== undefined) return reusable;
-  const redirectedAnchor = Object.hasOwn(targets, sessionId) && tileSessionId(targets, sessionId) !== sessionId;
-  return order.includes(sessionId) || redirectedAnchor ? freshAnchor() : sessionId;
 }
 
 export function canRememberRootSession(id, hint, byId) {
@@ -80,48 +25,6 @@ export function reconcileTileRoot(anchor, id, hint, byId, pending, bindings) {
   } else if (hint !== false && !Object.hasOwn(byId, id)) pending.set(anchor, id);
   else pending.delete(anchor);
 }
-
-export function createSessionBindingStore(getStorage, events) {
-  const listeners = new Set();
-  let snapshot = { targets: Object.create(null), saveFailed: false };
-  try { snapshot.targets = parseSessionBindings(getStorage().getItem(SESSION_BINDINGS_KEY)); }
-  catch { snapshot.saveFailed = true; }
-  function publish(targets, saveFailed) {
-    snapshot = { targets, saveFailed };
-    for (const notify of listeners) notify();
-  }
-  function storageChanged(event) {
-    if (event.key !== SESSION_BINDINGS_KEY && event.key !== null) return;
-    try {
-      const storage = getStorage();
-      if (event.storageArea === storage) publish(parseSessionBindings(storage.getItem(SESSION_BINDINGS_KEY)), false);
-    } catch { publish(snapshot.targets, true); }
-  }
-  events.addEventListener('storage', storageChanged);
-  return {
-    getSnapshot: () => snapshot,
-    subscribe(notify) { listeners.add(notify); return () => listeners.delete(notify); },
-    sync() {
-      if (snapshot.saveFailed) return; // Do not roll back unsaved local work.
-      try {
-        const targets = parseSessionBindings(getStorage().getItem(SESSION_BINDINGS_KEY));
-        const keys = Object.keys(targets);
-        if (keys.length !== Object.keys(snapshot.targets).length || keys.some(key => targets[key] !== snapshot.targets[key])) publish(targets, false);
-      } catch { publish(snapshot.targets, true); }
-    },
-    bind(anchor, sessionId) {
-      if (!bindingIdValid(anchor) || !bindingIdValid(sessionId) || (snapshot.targets[anchor] === sessionId && !snapshot.saveFailed)) return;
-      const targets = Object.assign(Object.create(null), snapshot.targets);
-      targets[anchor] = sessionId;
-      let saveFailed = false;
-      try { getStorage().setItem(SESSION_BINDINGS_KEY, JSON.stringify(targets)); } catch { saveFailed = true; }
-      publish(targets, saveFailed);
-    },
-    dispose() { events.removeEventListener('storage', storageChanged); listeners.clear(); },
-  };
-}
-
-export const PANEL_VIEW_KEY = 'dsh-tile-layout:active-panel:v1';
 
 export function reusableTileBlank(workspace, workspaceState, sessionState, occupied, agentPreset, bindingOf = () => undefined) {
   if (workspaceState?.phase !== 'ready' || sessionState?.phase !== 'ready') return undefined;
@@ -170,76 +73,6 @@ export async function createDefaultTileSession(ctx, getOccupied = () => new Set(
     if (getOccupied().has(id)) throw new Error('New session was already claimed by another tile');
   }
   return id;
-}
-
-// sessionStorage restores the active panel independently in each tab.
-export function rememberTilePanel(layout, getStorage, panelId) {
-  let restore = false;
-  try { restore = getStorage().getItem(PANEL_VIEW_KEY) === '1'; } catch { /* Memory-only navigation remains usable. */ }
-  if (restore) layout.selectPanel(panelId);
-  const save = () => {
-    try { getStorage().setItem(PANEL_VIEW_KEY, layout.panelInfo.getSnapshot().activePanelId === panelId ? '1' : '0'); }
-    catch { /* A restricted browser must not break panel navigation. */ }
-  };
-  const off = layout.panelInfo.subscribe(save);
-  save();
-  return off;
-}
-
-export function createOrderStore(getStorage, events) {
-  const listeners = new Set();
-  let snapshot = { order: [], saveFailed: false };
-  try {
-    snapshot.order = parseOrder(getStorage().getItem(STORAGE_KEY));
-  } catch {
-    snapshot.saveFailed = true;
-  }
-  function publish(order, saveFailed) {
-    if (saveFailed === snapshot.saveFailed && order.length === snapshot.order.length
-      && order.every((id, i) => id === snapshot.order[i])) return;
-    snapshot = { order, saveFailed };
-    for (const notify of listeners) notify();
-  }
-  function update(operation) {
-    const order = operation(snapshot.order);
-    if (order === snapshot.order) return;
-    let saveFailed = false;
-    try {
-      getStorage().setItem(STORAGE_KEY, JSON.stringify(order));
-    } catch {
-      saveFailed = true;
-    }
-    publish(order, saveFailed);
-  }
-  function onStorage(event) {
-    if (event.key !== STORAGE_KEY && event.key !== null) return;
-    try {
-      const storage = getStorage();
-      if (event.storageArea === storage) publish(parseOrder(storage.getItem(STORAGE_KEY)), false);
-    } catch {
-      publish(snapshot.order, true);
-    }
-  }
-  events.addEventListener('storage', onStorage);
-  return {
-    getSnapshot: () => snapshot,
-    subscribe(notify) {
-      listeners.add(notify);
-      return () => listeners.delete(notify);
-    },
-    sync() {
-      if (snapshot.saveFailed) return;
-      try { publish(parseOrder(getStorage().getItem(STORAGE_KEY)), false); }
-      catch { publish(snapshot.order, true); }
-    },
-    include: id => update(order => order.includes(id) ? order : [...order, id]),
-    prepend: id => update(order => order[0] === id ? order : [id, ...order.filter(value => value !== id)]),
-    toggle: id => update(order => order.includes(id) ? order.filter(value => value !== id) : [...order, id]),
-    toggleFront: id => update(order => order.includes(id) ? order.filter(value => value !== id) : [id, ...order]),
-    move: (id, targetId) => update(order => moveTo(order, id, targetId)),
-    step: (id, offset) => update(order => moveBy(order, id, offset)),
-    dispose() { events.removeEventListener('storage', onStorage); listeners.clear(); },
-  };
 }
 
 export function paneColumns(width, count) {

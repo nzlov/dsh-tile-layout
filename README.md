@@ -84,6 +84,7 @@ Cards use transparent structural layers over one shared outer background and fil
 
 ## Limits and lifecycle
 
+- Ordinary conversation pages load the sidebar entry and header button. The first visit to Tile Layout loads the full panel. Leaving it releases the panel’s listeners and native-view integration.
 - Cards load near the viewport. An idle card releases its view after 30 seconds offscreen. Running sessions, pending interactions, active right sidebars or terminals, and focused editors keep their view mounted.
 - Mobile switching follows the same policy. Reopening a sleeping card restores persisted drafts. Its transient scroll position can reset.
 - Layout preferences are browser-local, not cross-device synchronization.
@@ -91,6 +92,6 @@ Cards use transparent structural layers over one shared outer background and fil
 
 ## Development
 
-After changing client sources or locale resources, run `npm run build`, `npm run check`, and `npm test` before packing. The generated [client.js](<client.js>) is the installable browser entry and uses the Host's React instance. It **must remain tracked in Git and included in packages**; do not ignore it.
+After changing client sources or locale resources, run `npm run build`, `npm run check`, and `npm test` before packing. The generated [client.js](<client.js>) is the browser entry. It loads [client.panel.js](<client.panel.js>) on demand using the Host’s module loader. Both files must be tracked in Git and included in the npm package.
 
 [MIT License](<LICENSE>) · Copyright © 2026 nzlov.

@@ -2,23 +2,15 @@ import { createTileHostCompat } from './host-compat.js';
 import { createNativeTileComponents, TILE_SESSION_SLOT, TILE_PANE_SLOT } from './native-pane.js';
 import { createTileLineage } from './lineage-view.js';
 
-function newTileAnchor() {
-  return 'tile:' + (globalThis.crypto?.randomUUID?.()
-    ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`);
-}
-
-export function createTilePlugin(React, css, dictionaries, createPortal, primitives) {
+export function createTilePanelPlugin(React, createPortal, primitives, { css, dictionaries, panel, panelSlot, selection }) {
   const { createElement: h, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } = React;
-  const panel = 'dsh-tile-layout';
   const mobileQuery = '(max-width: 767px), (max-width: 950px) and (pointer: coarse)';
   const Splitter = createSplitter(React);
   const TileLineage = createTileLineage(React, createPortal, primitives);
   const statusLabels = { running: 'statusRunning', waiting: 'statusWaiting', idle: 'statusIdle', unknown: 'statusUnknown' };
-  const headerCss = `.dsh-st-toggle{display:inline-flex;flex:0 0 auto;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer}.dsh-st-toggle:hover,.dsh-st-toggle[aria-pressed=true]{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-brand-text)}.dsh-st-toggle:focus-visible{outline:2px solid var(--dsw-alias-brand-primary);outline-offset:1px}`;
 
   const paths = {
     tiles: 'M3 4.5h7.5v15H3z M13.5 4.5H21v15h-7.5z',
-    tilesSelected: 'M3 4.5h7.5v15H3z M13.5 4.5H21v15h-7.5z M15.5 12l1.2 1.3 2.3-2.6',
     prev: 'm14.5 5.5-6.5 6.5 6.5 6.5',
     next: 'm9.5 5.5 6.5 6.5-6.5 6.5',
     up: 'm5.5 14.5 6.5-6.5 6.5 6.5',
@@ -57,15 +49,14 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
   }
 
   return {
-    inject: ['slots', 'layout', 'locale', 'sessions', 'uiWorkspace', 'workspaces'],
+    name: panel + ': panel',
     apply(ctx) {
-      let store, sizes, bindings;
+      const { store, bindings } = selection.getStores();
+      let sizes;
       ctx.effect(() => {
-        store = createOrderStore(() => window.localStorage, window);
         sizes = createSizingStore(() => window.localStorage, window);
-        bindings = createSessionBindingStore(() => window.localStorage, window);
-        return () => { store.dispose(); sizes.dispose(); bindings.dispose(); };
-      }, `${panel}: browser preferences`);
+        return sizes.dispose;
+      }, panel + ': sizing preferences');
       const compat = createTileHostCompat(ctx, window, panel);
       ctx.effect(compat.install, `${panel}: native host compatibility`);
       // Installed client modules get a Cordis Context. The dynamic package
@@ -82,36 +73,9 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
         });
       }
       const { TileCard, ScopedPane } = createNativeTileComponents(React, ctx, compat, bindings, { Button, PaneMessage, TileLineage, statusLabels });
-      ctx.effect(() => ctx.locale.register(panel, dictionaries), `${panel}: locales`);
-      const label = ctx.locale.bind(panel);
-      const useOrder = () => useSyncExternalStore(store.subscribe, store.getSnapshot);
-      const useBindings = () => useSyncExternalStore(bindings.subscribe, bindings.getSnapshot);
-      function joinSession(sessionId, beforeAdd) {
-        // A previous Web Lock holder may have written before this tab received
-        // its storage events. Join against current preferences, not stale React.
-        store.sync(); bindings.sync(); sizes.sync();
-        const anchor = chooseSessionTile(store.getSnapshot().order, bindings.getSnapshot().targets, sessionId,
-          newTileAnchor);
-        beforeAdd?.(anchor);
-        bindings.bind(anchor, sessionId);
-        store.prepend(anchor);
-        return anchor;
-      }
-
-      function Toggle({ sessionId, useSessions, t }) {
-        const { order } = useOrder();
-        const { targets } = useBindings();
-        const isSubagent = useSessions(state => state.byId[sessionId]?.origin === 'subagent');
-        if (isSubagent) return null;
-        const anchor = findSessionTile(order, targets, sessionId);
-        const selected = anchor !== undefined;
-        return h(React.Fragment, null, h('style', null, headerCss),
-          h('button', {
-            type: 'button', className: 'dsh-st-toggle', title: t(selected ? 'remove' : 'add'),
-            'aria-label': t('toggle'), 'aria-pressed': selected,
-            onClick: () => selected ? store.toggle(anchor) : joinSession(sessionId),
-          }, h(Icon, { name: selected ? 'tilesSelected' : 'tiles' })));
-      }
+      ctx.effect(() => ctx.locale.register(panelSlot, dictionaries), panel + ': panel locales');
+      const useOrder = () => useSyncExternalStore(selection.subscribe, store.getSnapshot);
+      const useBindings = () => useSyncExternalStore(selection.subscribe, bindings.getSnapshot);
 
       function Panel({ useSessions, useSessionStatus, useWorkspaces, t, SessionProvider, renderSlot }) {
         const [manage, setManage] = useState(false);
@@ -251,7 +215,8 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
           sizes.save({ ...saved, paneWidths: { ...saved.paneWidths, [id]: defaultSessionWidth(saved) } });
         }
         function addSession(sessionId) {
-          const anchor = joinSession(sessionId, prepareAddedWidth);
+          sizes.sync();
+          const anchor = selection.update(sessionId, { beforeAdd: prepareAddedWidth });
           setActiveId(anchor); setRevealId(anchor);
         }
         function toggle(id) {
@@ -478,25 +443,14 @@ export function createTilePlugin(React, css, dictionaries, createPortal, primiti
 
       }
 
-      ctx.slots.inject('main', function* () {
-        yield ctx.slots.register({
-          name: 'main', key: panel, locale: panel,
-          children: { [TILE_SESSION_SLOT]: { kind: 'single', scope: 'session' } },
-        }, Panel);
-        yield ctx.slots.register({
-          name: TILE_SESSION_SLOT, children: { [TILE_PANE_SLOT]: { kind: 'single', scope: 'session' } },
-        }, ScopedPane);
-        yield compat.bridge(TILE_SESSION_SLOT, ScopedPane);
-        // Restore only after main exists. Reverse disposal unsubscribes before
-        // removing the entry, so HMR cannot clear the saved active-page flag.
-        yield rememberTilePanel(ctx.layout, () => window.sessionStorage, panel);
-      });
-      ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-        name: 'sidebar.panellist', id: panel, order: 5, label: () => label('title'),
-      }, ({ size }) => h(Icon, { name: 'tiles', size })));
-      ctx.slots.inject('conversation.session.header.utilities', () => ctx.slots.register({
-        name: 'conversation.session.header.utilities', id: panel, order: 2, locale: panel,
-      }, Toggle));
+      ctx.effect(() => ctx.slots.register({
+        name: panelSlot, locale: panelSlot,
+        children: { [TILE_SESSION_SLOT]: { kind: 'single', scope: 'session' } },
+      }, Panel), panel + ': panel view');
+      ctx.effect(() => ctx.slots.register({
+        name: TILE_SESSION_SLOT, children: { [TILE_PANE_SLOT]: { kind: 'single', scope: 'session' } },
+      }, ScopedPane), panel + ': native conversation slot');
+      ctx.effect(() => compat.bridge(TILE_SESSION_SLOT, ScopedPane), panel + ': slot bridge');
     },
   };
 }

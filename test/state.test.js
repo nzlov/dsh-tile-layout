@@ -124,7 +124,7 @@ test('F5 restores an active tile panel without overwriting its flag with the ini
   const { storage } = fixture();
   const first = layoutFixture();
   const off = rememberTilePanel(first, () => storage, 'tiles');
-  assert.equal(storage.getItem(PANEL_VIEW_KEY), '0');
+  assert.equal(storage.getItem(PANEL_VIEW_KEY), null);
   first.selectPanel('tiles');
   assert.equal(storage.getItem(PANEL_VIEW_KEY), '1');
   off();

@@ -55,6 +55,8 @@
     "noResults": "No matching sessions",
     "noSessions": "No sessions available to add",
     "loading": "Loading sessions…",
+    "panelLoading": "Loading Tile Layout…",
+    "panelLoadError": "Could not load Tile Layout.",
     "loadError": "This session could not be opened.",
     "nativeLoadError": "Could not load this conversation. Retry, or open it in the main conversation from the tile toolbar.",
     "openRightbar": "Open this conversation’s right sidebar",
