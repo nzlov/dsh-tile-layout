@@ -47,6 +47,7 @@ dsh plugin --profile web add 'git+https://github.com/nzlov/dsh-tile-layout.git#m
 ```sh
 git clone https://github.com/nzlov/dsh-tile-layout.git
 cd dsh-tile-layout
+npm install --ignore-scripts --no-package-lock
 npm run build
 npm run check
 npm test

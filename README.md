@@ -47,6 +47,7 @@ Replace `web` if you use another profile. This GitHub option follows the `main` 
 ```sh
 git clone https://github.com/nzlov/dsh-tile-layout.git
 cd dsh-tile-layout
+npm install --ignore-scripts --no-package-lock
 npm run build
 npm run check
 npm test
