@@ -12,7 +12,7 @@ A session-tiling panel for DSH Web. Keep several complete native conversations s
 
 ## Installation
 
-Requires DSH Web `>=0.2.2-rc.5 <0.3.0`.
+Requires DSH Web `>=0.2.2-rc.5`.
 
 ### From npm
 

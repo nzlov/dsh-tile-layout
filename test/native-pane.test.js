@@ -59,8 +59,9 @@ test('a scoped pane dispatches main content, native header and rightbar only whe
     getSlotFlags: () => ({ canRenderNativeHeader: header, canRenderNativeRightbar: true }),
   };
   const { ScopedPane } = createNativeTileComponents(React, {}, compat, {}, { Button, statusLabels: { idle: 'statusIdle' } });
+  const openWorkspace = () => {};
   const props = {
-    card: { sessionId: 'session-a' }, sessionId: 'session-a', summaryBlank: false, title: 'A', status: 'idle', t: key => key,
+    card: { sessionId: 'session-a', openWorkspace }, sessionId: 'session-a', summaryBlank: false, title: 'A', status: 'idle', t: key => key,
     useSession: select => select({ blank: false, openState: 'open' }),
     useConversation: select => select({ activeTargets: new Set() }),
     renderSlot: (...args) => { calls.push(args); },
@@ -69,13 +70,13 @@ test('a scoped pane dispatches main content, native header and rightbar only whe
   };
   let view = ScopedPane(props);
   assert.deepEqual(calls, [
-    ['conversation.header', {}], ['conversation.content', { variant: 'main', phase: 'active', hero: false }],
+    ['conversation.header', {}], ['conversation.content', { variant: 'main', phase: 'active', hero: false, onWorkspaceSelected: openWorkspace }],
   ]);
   assert.equal(view.children[1], undefined);
   header = false;
   calls.length = 0;
   view = ScopedPane({ ...props, rightbarMounted: true });
-  assert.deepEqual(calls, [['conversation.content', { variant: 'main', phase: 'active', hero: false }]]);
+  assert.deepEqual(calls, [['conversation.content', { variant: 'main', phase: 'active', hero: false, onWorkspaceSelected: openWorkspace }]]);
   assert.equal(view.children[0].children[0].children[0].children[2].type, Button);
   assert.equal(view.children[1].props.card, props.card);
 

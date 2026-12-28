@@ -494,8 +494,16 @@ test('rightbar callbacks update only the card and retain scoped controls', () =>
   owner.reportAutoFullscreen(true);
   owner.toggleFullscreen();
   owner.openTab('guide');
-  assert.deepEqual(presentation, [{ shown: true, track: true, fullscreen: false }]);
+  // DSH 0.4 passes (sessionId, presentation) and derives autoFullscreen from shown && fullscreen && !track.
+  owner.syncPresentation('other', { shown: true, track: false, fullscreen: true });
+  owner.syncPresentation('s1', { shown: true, track: false, fullscreen: true });
+  owner.toggleFullscreen();
+  assert.deepEqual(presentation, [
+    { shown: true, track: true, fullscreen: false },
+    { shown: true, track: false, fullscreen: true },
+  ]);
   assert.deepEqual(operations, [['split', 's1', 'allowed'], ['mode', 's1', 'fullscreen'],
+    ['expand', 's1', false], ['mode', 's1', 'push'],
     ['expand', 's1', false], ['mode', 's1', 'push']]);
   assert.deepEqual(fixture.sidebar.calls, [['tab', 's1', 'guide', undefined]]);
   fixture.dispose();

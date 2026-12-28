@@ -715,7 +715,14 @@ export function createTileHostCompat(ctx, win, panel) {
       const id = card.sessionId;
       const actions = () => adoptedStore(id)?.actions;
       return {
-        syncPresentation,
+        syncPresentation: (first, second) => {
+          const hasSession = typeof first === 'string';
+          if (hasSession && first !== id) return;
+          const presentation = hasSession ? second : first;
+          if (!presentation || typeof presentation !== 'object') return;
+          if (hasSession) autoFullscreen = Boolean(presentation.shown && presentation.fullscreen && !presentation.track);
+          syncPresentation(presentation);
+        },
         reportAutoFullscreen: value => { autoFullscreen = value; },
         measureRoom: rule => { canSplitPane = rule; },
         openTab: (kind, options) => sidebar?.openTabIn?.(id, kind, options),

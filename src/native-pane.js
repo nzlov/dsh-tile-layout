@@ -330,7 +330,9 @@ export function createNativeTileComponents(React, ctx, compat, bindings, { Butto
           h('strong', { title }, title), h('span', { className: 'dsh-st-session-status', 'data-status': status }, t(statusLabels[status])),
           h(Button, { icon: 'rightbar', label: t(nativeRightbar ? 'openRightbar' : 'rightbarUnavailable'),
             disabled: !nativeRightbar || presentation.shown, onClick: () => compat.revealRightbar(card) }))),
-      showContent ? renderFactorySlot('conversation.content', { variant: 'main', phase, hero })
+      showContent ? renderFactorySlot('conversation.content', {
+        variant: 'main', phase, hero, onWorkspaceSelected: card?.openWorkspace,
+      })
         : h(PaneMessage, { text: t('nativeLoadError'), retry, t })),
     rightbarMounted && nativeRightbar && h(TileRightbar, {
       card, renderSlot, width, onPresentation, onRetainedTabs,
